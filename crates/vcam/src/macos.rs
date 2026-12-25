@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use crate::{Device, Error, Format, Result, VirtualCamera};
+use crate::{Device, Error, Format, PixelFormat, Result, VirtualCamera};
 
 pub const DEVICE_ID: &str = "dal";
 const DEVICE_NAME: &str = "Shuttercast";
@@ -33,10 +33,39 @@ struct Header {
     slots: AtomicU32,
     reserved: AtomicU32,
     published: AtomicU64,
-    epoch: u64,
+    epoch: AtomicU64,
 }
 
 const HEADER_SIZE: usize = std::mem::size_of::<Header>();
+
+/// Combine the creator's pid with a monotonic timestamp so every publisher
+/// generation has a distinct epoch (pid in the high 32 bits, monotonic ns low).
+fn new_epoch(pid: i32) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    let monotonic = unsafe {
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 {
+            (ts.tv_sec as u64)
+                .wrapping_mul(1_000_000_000)
+                .wrapping_add(ts.tv_nsec as u64)
+        } else {
+            0
+        }
+    };
+    ((pid as u32 as u64) << 32) | (monotonic & 0xFFFF_FFFF)
+}
+
+/// `kill(pid, 0)` reports whether the publisher that created this SHM mapping
+/// is still alive (EPERM means it exists but belongs to another user).
+fn publisher_alive(pid: i32) -> bool {
+    if pid <= 0 {
+        return false;
+    }
+    let result = unsafe { libc::kill(pid, 0) };
+    result == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
 
 const fn align8(size: usize) -> usize {
     (size + 7) & !7
@@ -89,7 +118,11 @@ fn create_mapping(total: usize) -> Result<(*mut u8, RawFd, bool)> {
     } else {
         created = true;
     }
-    if unsafe { libc::ftruncate(fd, total as libc::off_t) } != 0 {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let too_small = created
+        || unsafe { libc::fstat(fd, stat.as_mut_ptr()) != 0 }
+        || unsafe { stat.assume_init().st_size < total as libc::off_t };
+    if too_small && unsafe { libc::ftruncate(fd, total as libc::off_t) } != 0 {
         let error = last_os_error();
         unsafe {
             libc::close(fd);
@@ -219,11 +252,15 @@ pub fn devices() -> Result<Vec<Device>> {
     }])
 }
 
+pub fn formats(_id: &str) -> &'static [PixelFormat] {
+    &[PixelFormat::Yuyv]
+}
+
 pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
     if id != DEVICE_ID {
         return Err(Error::NotFound(id.to_string()));
     }
-    if !supported(format.width, format.height) {
+    if format.pixel != PixelFormat::Yuyv || !supported(format.width, format.height) {
         return Err(Error::FormatRejected(
             format.width,
             format.height,
@@ -233,9 +270,33 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
     let size = format.frame_size();
     let total = total_len(size, SLOTS as usize);
     let (base, fd, created) = create_mapping(total)?;
+    let epoch = new_epoch(unsafe { libc::getpid() });
+    let header = unsafe { &*(base as *const Header) };
+    if !created {
+        let previous = header.epoch.load(Ordering::Acquire);
+        if header.magic.load(Ordering::Acquire) == MAGIC && publisher_alive((previous >> 32) as i32)
+        {
+            unsafe {
+                libc::munmap(base.cast(), total);
+                libc::close(fd);
+            }
+            return Err(Error::Platform(
+                "another Shuttercast virtual camera publisher is already active".to_string(),
+            ));
+        }
+    }
     unsafe {
-        ptr::write_bytes(base, 0, total);
-        let header = &*(base as *const Header);
+        // Only the creator (or a successor taking over a dead publisher)
+        // initializes the header and slot sequence words; frame bytes are never
+        // zero-filled on a second open().
+        ptr::write_bytes(base, 0, HEADER_SIZE);
+        for slot in 0..SLOTS {
+            ptr::write_bytes(
+                base.add(HEADER_SIZE + slot as usize * slot_stride(size)),
+                0,
+                SLOT_HEADER,
+            );
+        }
         header.version.store(VERSION, Ordering::Relaxed);
         header.width.store(format.width, Ordering::Relaxed);
         header.height.store(format.height, Ordering::Relaxed);
@@ -243,9 +304,16 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
         header.frame_size.store(size as u32, Ordering::Relaxed);
         header.slots.store(SLOTS, Ordering::Relaxed);
         header.published.store(0, Ordering::Relaxed);
+        header.epoch.store(epoch, Ordering::Release);
         header.magic.store(MAGIC, Ordering::Release);
     }
-    tracing::info!(device = DEVICE_ID, ?format, size, "virtual camera ready");
+    tracing::info!(
+        device = DEVICE_ID,
+        ?format,
+        size,
+        epoch,
+        "virtual camera ready"
+    );
     Ok(Box::new(Publisher {
         base,
         len: total,
@@ -279,6 +347,30 @@ mod tests {
         assert_eq!(frame % 8, 0);
         assert_eq!(slot_stride(frame), frame + SLOT_HEADER);
         assert_eq!(total_len(frame, 3), 48 + 3 * (frame + SLOT_HEADER));
+    }
+
+    #[test]
+    fn epoch_encodes_the_creator_pid() {
+        let pid = unsafe { libc::getpid() };
+        assert_eq!((new_epoch(pid) >> 32) as i32, pid);
+        assert!(publisher_alive(pid));
+        assert!(!publisher_alive(0));
+    }
+
+    #[test]
+    fn close_is_idempotent() {
+        let mut publisher = Publisher {
+            base: ptr::null_mut(),
+            len: 0,
+            fd: -1,
+            created: false,
+            format: Format::new(640, 360),
+            frames: 0,
+            open: false,
+        };
+        assert!(publisher.close().is_ok());
+        assert!(publisher.close().is_ok());
+        assert_eq!(publisher.format().pixel, PixelFormat::Yuyv);
     }
 
     #[test]

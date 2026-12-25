@@ -11,6 +11,8 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # G13: end-to-end tests must fail rather than silently skip when the desktop binary is absent.
+  SHUTTERCAST_E2E_STRICT: 1
 
 jobs:
   rust:
@@ -22,15 +24,20 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Install FFmpeg development libraries
+      - name: Install FFmpeg (CLI + development libraries)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ffmpeg libavcodec-dev \
             libavformat-dev libavutil-dev libswscale-dev libswresample-dev \
             libavfilter-dev libavdevice-dev libclang-dev libfontconfig1-dev
+      - name: Verify ffmpeg CLI for codec reference comparisons (G14)
+        run: ffmpeg -version
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # Build workspace first so E2E tests find the shuttercast-desktop binary.
       - run: cargo build --workspace
+      - name: Validate doc anchors and code index (G20)
+        run: python3 scripts/code_index.py --check
       - run: cargo test --workspace
 
   cross-check:
@@ -44,4 +51,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - run: cargo check -p shuttercast-core -p shuttercast-vcam
+      - name: Install FFmpeg development libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        # Keep this pinned FFmpeg asset in sync with the Windows job in release.yml.
+        run: |
+          Invoke-WebRequest -Uri https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip -OutFile ffmpeg.zip
+          Expand-Archive ffmpeg.zip -DestinationPath ffmpeg
+          $root = (Get-ChildItem ffmpeg -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$root" >> $env:GITHUB_ENV
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          }
+      - name: Install FFmpeg development libraries (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ffmpeg pkg-config
+          echo "PKG_CONFIG_PATH=$(brew --prefix ffmpeg)/lib/pkgconfig" >> "$GITHUB_ENV"
+      # G41: check codec (FFmpeg FFI), desktop (Slint), vcam-dal (CoreMediaIO), vcam and synth too.
+      - run: cargo check --workspace --exclude shuttercast-android

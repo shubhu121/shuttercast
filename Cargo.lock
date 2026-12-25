@@ -4275,6 +4275,7 @@ dependencies = [
  "arboard",
  "clap",
  "dirs",
+ "ffmpeg-next",
  "ring",
  "serde",
  "shuttercast-codec",
@@ -4298,6 +4299,7 @@ dependencies = [
  "libc",
  "shuttercast-core",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
 ]

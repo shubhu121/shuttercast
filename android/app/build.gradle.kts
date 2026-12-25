@@ -1,3 +1,18 @@
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.ConfigurableFileCollection
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.provider.MapProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.Input
+import org.gradle.api.tasks.InputFiles
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputDirectory
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.process.ExecOperations
+import javax.inject.Inject
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -52,18 +67,42 @@ fun ndkHome(): String {
     return installed.absolutePath
 }
 
-val cargoBuild by tasks.registering {
-    val output = layout.buildDirectory.dir("rust")
-    outputs.dir(output)
-    doLast {
-        val ndk = ndkHome()
-        val host = if (System.getProperty("os.name").startsWith("Mac")) "darwin-x86_64" else "linux-x86_64"
-        rustTargets.forEach { (_, target) ->
-            val toolchain = "$ndk/toolchains/llvm/prebuilt/$host/bin"
-            val clang = "$toolchain/${target}26-clang"
+fun ndkHost(): String =
+    if (System.getProperty("os.name").startsWith("Mac")) "darwin-x86_64" else "linux-x86_64"
+
+/** HIL-01/G44: injected ExecOperations works on both Gradle 8 and Gradle 9. */
+abstract class CargoBuildTask : DefaultTask() {
+    @get:Inject
+    abstract val execOperations: ExecOperations
+
+    @get:Input
+    abstract val targets: MapProperty<String, String>
+
+    @get:Input
+    abstract val toolchain: Property<String>
+
+    @get:Input
+    abstract val clangApi: Property<String>
+
+    @get:Internal
+    abstract val workspace: DirectoryProperty
+
+    @get:InputFiles
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val rustSources: ConfigurableFileCollection
+
+    @get:OutputDirectory
+    abstract val output: DirectoryProperty
+
+    @TaskAction
+    fun build() {
+        val toolchain = toolchain.get()
+        val api = clangApi.get()
+        targets.get().forEach { (_, target) ->
+            val clang = "$toolchain/${target}$api-clang"
             val key = target.replace('-', '_')
-            project.exec {
-                workingDir = rootProject.projectDir.resolve("..")
+            execOperations.exec {
+                workingDir = workspace.get().asFile
                 environment("CARGO_TARGET_" + target.uppercase().replace('-', '_') + "_LINKER", clang)
                 environment("CC_$key", clang)
                 environment("AR_$key", "$toolchain/llvm-ar")
@@ -84,10 +123,40 @@ val cargoBuild by tasks.registering {
     }
 }
 
+val rustOutput = layout.buildDirectory.dir("rust")
+val ndkToolchain = provider { "${ndkHome()}/toolchains/llvm/prebuilt/${ndkHost()}/bin" }
+
+val cargoBuild by tasks.registering(CargoBuildTask::class) {
+    targets.set(rustTargets)
+    toolchain.set(ndkToolchain)
+    clangApi.set("26")
+    workspace.set(layout.projectDirectory.dir("../.."))
+    // A plain directory input can leave Gradle thinking cargoBuild is
+    // UP-TO-DATE after Rust source edits; track every source file explicitly.
+    rustSources.from(
+        fileTree("../../crates") { include("**/*.rs", "**/Cargo.toml") },
+        layout.projectDirectory.file("../../Cargo.toml"),
+        layout.projectDirectory.file("../../Cargo.lock"),
+    )
+    output.set(rustOutput)
+}
+
+val libcxxShared = provider {
+    val host = ndkHost()
+    file("${ndkHome()}/toolchains/llvm/prebuilt/$host/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so")
+}
+
 val copyNativeLibraries by tasks.registering {
     dependsOn(cargoBuild)
-    val output = layout.buildDirectory.dir("rust")
+    val output = rustOutput
     val destination = layout.projectDirectory.dir("src/main/jniLibs").asFile
+    // Track the rebuilt Rust .so as an input so an UP-TO-DATE copy step
+    // cannot leave a fresh cargoBuild output out of the APK.
+    rustTargets.values.forEach { target ->
+        inputs.file(provider {
+            output.get().asFile.resolve("$target/release/libshuttercast_android.so")
+        })
+    }
     outputs.dir(destination)
     doLast {
         rustTargets.forEach { (abi, target) ->
@@ -95,6 +164,12 @@ val copyNativeLibraries by tasks.registering {
             val abiDirectory = destination.resolve(abi)
             abiDirectory.mkdirs()
             library.copyTo(abiDirectory.resolve(library.name), overwrite = true)
+            // HIL-02: bundle libc++_shared.so when the NDK provides it so Slint's
+            // prebuilt Skia can resolve std::__ndk1::__hash_memory (NDK r30+).
+            val libcxx = libcxxShared.get()
+            if (libcxx.isFile) {
+                libcxx.copyTo(abiDirectory.resolve(libcxx.name), overwrite = true)
+            }
         }
     }
 }

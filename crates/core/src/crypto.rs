@@ -4,8 +4,15 @@ use ring::digest::{SHA256, digest};
 use crate::error::{Error, Result};
 use crate::packet::HEADER_LEN;
 
-pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-shuttercast-v1";
+pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-shuttercast-v2";
 pub const TAG_LEN: usize = 16;
+
+/// AEAD domain separation: sender-to-receiver media.
+pub const DOMAIN_MEDIA: u8 = 0x01;
+/// AEAD domain separation: authenticated receiver-to-sender probes.
+pub const DOMAIN_PROBE: u8 = 0x02;
+/// AEAD domain separation: authenticated sender-to-receiver probe echoes.
+pub const DOMAIN_ECHO: u8 = 0x03;
 
 #[derive(Clone)]
 pub struct MediaKey {
@@ -21,34 +28,72 @@ impl MediaKey {
         }
     }
 
-    pub fn seal(&self, header: &[u8; HEADER_LEN], payload: &mut Vec<u8>) -> Result<()> {
+    pub fn seal(
+        &self,
+        header: &[u8; HEADER_LEN],
+        payload: &mut Vec<u8>,
+        domain: u8,
+        epoch: u8,
+    ) -> Result<()> {
         self.key
-            .seal_in_place_append_tag(nonce(header), Aad::from(&header[..]), payload)
+            .seal_in_place_append_tag(
+                nonce(header, domain, epoch),
+                Aad::from(&header[..]),
+                payload,
+            )
             .map_err(|_| Error::Tls("cannot seal a media packet".into()))
     }
 
-    pub fn open(&self, header: &[u8; HEADER_LEN], payload: &mut Vec<u8>) -> Result<()> {
-        let plain = self
-            .key
-            .open_in_place(
-                nonce(header),
-                Aad::from(&header[..]),
-                payload.as_mut_slice(),
-            )
-            .map_err(|_| Error::Protocol("media packet failed authentication".into()))?;
-        let len = plain.len();
+    pub fn open(
+        &self,
+        header: &[u8; HEADER_LEN],
+        payload: &mut Vec<u8>,
+        domain: u8,
+        epoch: u8,
+    ) -> Result<()> {
+        let len = self.open_in_place_slice(header, payload.as_mut_slice(), domain, epoch)?;
         payload.truncate(len);
         Ok(())
     }
+
+    /// Authenticate and decrypt `payload` in place, returning the plaintext
+    /// length. Lets receive paths decrypt directly in their network buffer
+    /// without copying ciphertext into a scratch `Vec`.
+    pub fn open_in_place_slice(
+        &self,
+        header: &[u8; HEADER_LEN],
+        payload: &mut [u8],
+        domain: u8,
+        epoch: u8,
+    ) -> Result<usize> {
+        let plain = self
+            .key
+            .open_in_place(
+                nonce(header, domain, epoch),
+                Aad::from(&header[..]),
+                payload,
+            )
+            .map_err(|_| Error::Protocol("media packet failed authentication".into()))?;
+        Ok(plain.len())
+    }
 }
 
-fn nonce(header: &[u8; HEADER_LEN]) -> Nonce {
+/// `session_id: u16 BE || seq: u32 BE || domain || epoch || 0u32`.
+///
+/// The 14-bit `session_id` is taken from the top two bytes of the v2 header
+/// (masking off the 2-bit `kind` field), `seq` from bytes 3..7.
+pub fn nonce(header: &[u8; HEADER_LEN], domain: u8, epoch: u8) -> Nonce {
     let mut bytes = [0u8; 12];
-    bytes[..4].copy_from_slice(&header[4..8]);
-    bytes[4..8].copy_from_slice(&header[8..12]);
+    bytes[0] = header[1] & 0x3F;
+    bytes[1] = header[2];
+    bytes[2..6].copy_from_slice(&header[3..7]);
+    bytes[6] = domain;
+    bytes[7] = epoch;
     Nonce::assume_unique_for_key(bytes)
 }
 
+/// Returns `(key_s2r, key_r2s)`. Both peers retain both keys: `key_s2r` seals
+/// media, `key_r2s` seals probes and echoes (never `key_s2r` for echoes).
 pub fn derive_keys(secret: &[u8]) -> Result<(MediaKey, MediaKey)> {
     if secret.len() < 32 {
         return Err(Error::Tls("exported keying material is too short".into()));
@@ -84,60 +129,223 @@ mod tests {
     use super::*;
     use crate::packet::{FLAG_KEY, Header, Kind};
 
-    fn header(seq: u32) -> [u8; HEADER_LEN] {
+    fn header(kind: Kind, session_id: u32, seq: u32) -> [u8; HEADER_LEN] {
         Header {
-            kind: Kind::Video,
-            session_id: 5,
+            kind,
+            session_id,
             seq,
             frame_id: 1,
-            timestamp_us: 0,
+            ts16: 0,
             flags: FLAG_KEY,
             frag_index: 0,
-            frag_count: 1,
         }
         .encode()
+    }
+
+    #[test]
+    fn exporter_label_is_v2() {
+        assert_eq!(EXPORTER_LABEL, b"EXPORTER-shuttercast-v2");
+        assert_eq!((DOMAIN_MEDIA, DOMAIN_PROBE, DOMAIN_ECHO), (1, 2, 3));
+    }
+
+    #[test]
+    fn nonce_layout_is_session_seq_domain_epoch_zero() {
+        let raw = header(Kind::Video, 0x1234, 0x89AB_CDEF);
+        let bytes = nonce(&raw, DOMAIN_ECHO, 7).as_ref().to_vec();
+        assert_eq!(
+            bytes,
+            vec![0x12, 0x34, 0x89, 0xAB, 0xCD, 0xEF, 0x03, 0x07, 0, 0, 0, 0]
+        );
+        let probe = header(Kind::Probe, 0x1234, 0x8000_0001);
+        let probe_bytes = nonce(&probe, DOMAIN_PROBE, 0).as_ref().to_vec();
+        assert_eq!(
+            probe_bytes,
+            vec![0x12, 0x34, 0x80, 0x00, 0x00, 0x01, 0x02, 0, 0, 0, 0, 0]
+        );
+        assert_ne!(bytes, probe_bytes);
     }
 
     #[test]
     fn sealed_packets_open_with_the_same_key() {
         let (sender, _) = derive_keys(&[7u8; 32]).unwrap();
         let (receiver, _) = derive_keys(&[7u8; 32]).unwrap();
-        let raw = header(11);
+        let raw = header(Kind::Video, 5, 11);
         let mut payload = b"a picture".to_vec();
-        sender.seal(&raw, &mut payload).unwrap();
+        sender.seal(&raw, &mut payload, DOMAIN_MEDIA, 0).unwrap();
         assert_eq!(payload.len(), 9 + TAG_LEN);
-        receiver.open(&raw, &mut payload).unwrap();
+        receiver.open(&raw, &mut payload, DOMAIN_MEDIA, 0).unwrap();
         assert_eq!(payload, b"a picture");
     }
 
     #[test]
-    fn tampering_is_detected() {
-        let (sender, _) = derive_keys(&[3u8; 32]).unwrap();
-        let (receiver, _) = derive_keys(&[3u8; 32]).unwrap();
-        let raw = header(1);
-        let mut payload = b"a picture".to_vec();
-        sender.seal(&raw, &mut payload).unwrap();
-        payload[0] ^= 1;
-        assert!(receiver.open(&raw, &mut payload).is_err());
+    fn open_in_place_slice_matches_vec_open_and_detects_tampering() {
+        let (sender, _) = derive_keys(&[23u8; 32]).unwrap();
+        let (receiver, _) = derive_keys(&[23u8; 32]).unwrap();
+        let raw = header(Kind::Video, 5, 11);
+        // Seal into a standalone ciphertext slice and place it into a larger
+        // buffer to exercise decrypting an arbitrary sub-slice in place.
+        let mut ciphertext = b"a picture".to_vec();
+        sender.seal(&raw, &mut ciphertext, DOMAIN_MEDIA, 0).unwrap();
+        let mut wire = vec![0u8; HEADER_LEN + ciphertext.len() + 5];
+        wire[..HEADER_LEN].copy_from_slice(&raw);
+        wire[HEADER_LEN..HEADER_LEN + ciphertext.len()].copy_from_slice(&ciphertext);
 
-        let mut payload = b"a picture".to_vec();
-        sender.seal(&raw, &mut payload).unwrap();
-        let other = header(2);
-        assert!(receiver.open(&other, &mut payload).is_err());
+        let plain_len = receiver
+            .open_in_place_slice(
+                &raw,
+                &mut wire[HEADER_LEN..HEADER_LEN + ciphertext.len()],
+                DOMAIN_MEDIA,
+                0,
+            )
+            .unwrap();
+        assert_eq!(plain_len, 9);
+        assert_eq!(&wire[HEADER_LEN..HEADER_LEN + plain_len], b"a picture");
+        // Bytes past the ciphertext/tag in the receive buffer are untouched.
+        assert_eq!(&wire[HEADER_LEN + ciphertext.len()..], &[0u8; 5]);
+
+        // Short ciphertext and tampering must be rejected without exposing data.
+        assert!(
+            receiver
+                .open_in_place_slice(&raw, &mut wire[HEADER_LEN..HEADER_LEN + 3], DOMAIN_MEDIA, 0)
+                .is_err()
+        );
+        let mut tampered = ciphertext.clone();
+        tampered[0] ^= 1;
+        assert!(
+            receiver
+                .open_in_place_slice(&raw, &mut tampered, DOMAIN_MEDIA, 0)
+                .is_err()
+        );
+        let mut wrong_domain = ciphertext;
+        assert!(
+            receiver
+                .open_in_place_slice(&raw, &mut wrong_domain, DOMAIN_ECHO, 0)
+                .is_err()
+        );
     }
 
     #[test]
-    fn the_other_direction_key_does_not_open() {
+    fn dual_keys_are_distinct_and_isolated_by_direction() {
         let mut secret = [0u8; 32];
         for (index, byte) in secret.iter_mut().enumerate() {
             *byte = index as u8;
         }
-        let (sender, _) = derive_keys(&secret).unwrap();
-        let (_, wrong) = derive_keys(&secret).unwrap();
-        let raw = header(1);
+        let (key_s2r, key_r2s) = derive_keys(&secret).unwrap();
+        let (other_s2r, _) = derive_keys(&secret).unwrap();
+        let (_, other_r2s) = derive_keys(&secret).unwrap();
+        assert!(derive_keys(&[0u8; 31]).is_err());
+
+        let raw = header(Kind::Video, 9, 1);
+        let mut s2r = b"media".to_vec();
+        key_s2r.seal(&raw, &mut s2r, DOMAIN_MEDIA, 0).unwrap();
+        other_s2r.open(&raw, &mut s2r, DOMAIN_MEDIA, 0).unwrap();
+        let mut wrong = b"media".to_vec();
+        key_s2r.seal(&raw, &mut wrong, DOMAIN_MEDIA, 0).unwrap();
+        assert!(key_r2s.open(&raw, &mut wrong, DOMAIN_MEDIA, 0).is_err());
+
+        let mut r2s = b"probe".to_vec();
+        key_r2s.seal(&raw, &mut r2s, DOMAIN_PROBE, 0).unwrap();
+        other_r2s.open(&raw, &mut r2s, DOMAIN_PROBE, 0).unwrap();
+        assert!(key_s2r.open(&raw, &mut r2s, DOMAIN_PROBE, 0).is_err());
+    }
+
+    #[test]
+    fn domain_and_epoch_disjointness_blocks_cross_protocol_replay() {
+        let (key_s2r, key_r2s) = derive_keys(&[11u8; 32]).unwrap();
+        let raw = header(Kind::Probe, 0x1234, 0x8000_0005);
+        let pairs: [(u8, u8); 6] = [
+            (DOMAIN_MEDIA, 0),
+            (DOMAIN_PROBE, 0),
+            (DOMAIN_ECHO, 0),
+            (DOMAIN_MEDIA, 1),
+            (DOMAIN_PROBE, 1),
+            (DOMAIN_ECHO, 1),
+        ];
+        let mut nonces = Vec::new();
+        for (domain, epoch) in pairs {
+            let seal_key = if domain == DOMAIN_PROBE {
+                &key_r2s
+            } else {
+                &key_s2r
+            };
+            let mut sealed = b"authenticated".to_vec();
+            seal_key.seal(&raw, &mut sealed, domain, epoch).unwrap();
+            nonces.push(nonce(&raw, domain, epoch).as_ref().to_vec());
+            for (other_domain, other_epoch) in pairs {
+                if (domain, epoch) == (other_domain, other_epoch) {
+                    seal_key
+                        .open(&raw, &mut sealed, other_domain, other_epoch)
+                        .unwrap();
+                    assert_eq!(sealed, b"authenticated");
+                } else {
+                    let mut tampered = sealed.clone();
+                    assert!(
+                        seal_key
+                            .open(&raw, &mut tampered, other_domain, other_epoch)
+                            .is_err(),
+                        "domain/epoch ({domain},{epoch}) opened as ({other_domain},{other_epoch})"
+                    );
+                }
+            }
+        }
+        for (i, a) in nonces.iter().enumerate() {
+            for b in &nonces[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+
+    #[test]
+    fn echo_is_never_under_key_s2r() {
+        let mut secret = [0u8; 32];
+        for (index, byte) in secret.iter_mut().enumerate() {
+            *byte = 19 + index as u8;
+        }
+        let (key_s2r, key_r2s) = derive_keys(&secret).unwrap();
+        let echo = header(Kind::Probe, 5, 0x8000_0001);
+        let mut payload = b"echo body".to_vec();
+        key_r2s.seal(&echo, &mut payload, DOMAIN_ECHO, 0).unwrap();
+
+        let mut tampered = payload.clone();
+        assert!(key_s2r.open(&echo, &mut tampered, DOMAIN_ECHO, 0).is_err());
+        let mut wrong_domain = payload.clone();
+        assert!(
+            key_r2s
+                .open(&echo, &mut wrong_domain, DOMAIN_PROBE, 0)
+                .is_err()
+        );
+        key_r2s.open(&echo, &mut payload, DOMAIN_ECHO, 0).unwrap();
+        assert_eq!(payload, b"echo body");
+    }
+
+    #[test]
+    fn aad_and_ciphertext_tampering_is_detected() {
+        let (sender, _) = derive_keys(&[3u8; 32]).unwrap();
+        let (receiver, _) = derive_keys(&[3u8; 32]).unwrap();
+        let raw = header(Kind::Video, 1, 1);
         let mut payload = b"a picture".to_vec();
-        sender.seal(&raw, &mut payload).unwrap();
-        assert!(wrong.open(&raw, &mut payload).is_err());
+        sender.seal(&raw, &mut payload, DOMAIN_MEDIA, 0).unwrap();
+        payload[0] ^= 1;
+        assert!(receiver.open(&raw, &mut payload, DOMAIN_MEDIA, 0).is_err());
+
+        let mut payload = b"a picture".to_vec();
+        sender.seal(&raw, &mut payload, DOMAIN_MEDIA, 0).unwrap();
+        let other = header(Kind::Video, 1, 2);
+        assert!(
+            receiver
+                .open(&other, &mut payload, DOMAIN_MEDIA, 0)
+                .is_err()
+        );
+
+        let mut payload = b"a picture".to_vec();
+        sender.seal(&raw, &mut payload, DOMAIN_MEDIA, 0).unwrap();
+        let mut altered_header = raw;
+        altered_header[12] ^= FLAG_KEY;
+        assert!(
+            receiver
+                .open(&altered_header, &mut payload, DOMAIN_MEDIA, 0)
+                .is_err()
+        );
     }
 
     #[test]

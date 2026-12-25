@@ -15,6 +15,8 @@ object Native {
         filesDir: String,
     )
 
+    external fun setAddress(address: String)
+
     external fun setCameraInfo(cameras: Array<String>)
 
     external fun setCodecConfig(data: ByteArray)
@@ -28,5 +30,7 @@ object Native {
         mirror: Boolean,
     )
 
-    external fun pushAudio(buffer: ByteBuffer, size: Int, timestampUs: Long)
+    external fun reportError(code: String, message: String)
+
+    external fun reportPermissionResult(requestCode: Int, granted: Boolean)
 }

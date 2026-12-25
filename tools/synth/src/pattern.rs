@@ -110,7 +110,7 @@ pub fn counter(frame: &frame::Video) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ffmpeg::format::Pixel;
+    use ffmpeg::util::format::Pixel;
 
     #[test]
     fn the_counter_round_trips() {

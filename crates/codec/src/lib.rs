@@ -2,14 +2,16 @@ mod converter;
 mod decoder;
 
 pub use converter::{Converter, Scalers};
-pub use decoder::{Codec, Decoder};
-pub use ffmpeg::format::Pixel as PixelFormat;
+pub use decoder::{Codec, Decoder, hardware_acceleration_name};
 pub use ffmpeg::frame::Video as VideoFrame;
+pub use ffmpeg::util::format::Pixel as PixelFormat;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("ffmpeg error: {0}")]
     Ffmpeg(#[from] ffmpeg::Error),
+    #[error("hardware acceleration is required but unavailable: {0}")]
+    HardwareAcceleration(String),
     #[error("the codec {0:?} is not available in this FFmpeg build")]
     Unavailable(Codec),
     #[error("pixel format {0:?} cannot be written as packed bytes")]

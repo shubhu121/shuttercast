@@ -8,13 +8,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use shuttercast_core::DEFAULT_PORT;
-use shuttercast_core::control::PairRequest;
+use shuttercast_core::clock::monotonic_us;
+use shuttercast_core::control::{CameraState, PairRequest};
 use shuttercast_core::sender::{ApprovalPolicy, ClientApproval, Sender, SenderConfig, SenderEvent};
-use shuttercast_core::session::{CameraInfo, VideoCapability, VideoCodec, VideoConfig};
+use shuttercast_core::session::{
+    CameraInfo, QualityProfile, VideoCapability, VideoCodec, VideoConfig,
+};
 use shuttercast_core::tls::Identity;
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 
 use crate::bridge;
+use crate::log_to_logcat;
 use crate::{AppWindow, ClientItem};
 
 const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
@@ -197,11 +201,15 @@ fn decide(decision: Receiver<bool>, timeout: Duration) -> bool {
 
 struct Phone {
     config: StartConfig,
+    /// The LAN IP currently advertised over mDNS; refreshed on network changes.
+    advertise_address: Mutex<IpAddr>,
     runtime: tokio::runtime::Runtime,
     sender: Mutex<Option<Sender>>,
+    lifecycle: tokio::sync::Mutex<()>,
     ui: Mutex<Option<slint::Weak<AppWindow>>>,
     settings: Mutex<Settings>,
     stream: Mutex<Option<VideoConfig>>,
+    camera_state: Mutex<CameraState>,
     identity: Mutex<Option<Identity>>,
     clients: Arc<FileClients>,
     prompts: Prompts,
@@ -212,6 +220,9 @@ struct Phone {
 }
 
 static PHONE: OnceLock<Arc<Phone>> = OnceLock::new();
+/// Camera info can arrive from `MainActivity.onCreate` before `Native.start`
+/// initialises `PHONE` (G08). Keep the first snapshot until `phone()` runs.
+static INITIAL_CAMERAS: Mutex<Vec<CameraInfo>> = Mutex::new(Vec::new());
 
 fn identity_at(dir: &std::path::Path) -> Identity {
     let path = dir.join("identity.pem");
@@ -235,18 +246,28 @@ fn phone(config: StartConfig) -> Arc<Phone> {
                 .enable_all()
                 .build()
                 .expect("the tokio runtime can be created");
+            let initial_cameras = std::mem::take(&mut *INITIAL_CAMERAS.lock().unwrap());
             Arc::new(Phone {
                 identity: Mutex::new(Some(identity_at(&config.files_dir))),
                 clients: Arc::new(FileClients::load(config.files_dir.join("clients.txt"))),
+                advertise_address: Mutex::new(config.address),
                 config,
                 runtime,
                 sender: Mutex::new(None),
+                lifecycle: tokio::sync::Mutex::new(()),
                 ui: Mutex::new(None),
                 settings: Mutex::new(Settings {
-                    cameras: Vec::new(),
+                    cameras: initial_cameras,
                     camera: 0,
                 }),
                 stream: Mutex::new(None),
+                camera_state: Mutex::new(CameraState {
+                    camera_id: String::new(),
+                    rotation: 0,
+                    mirror: false,
+                    torch: false,
+                    zoom: 1.0,
+                }),
                 prompts: Prompts::default(),
                 client_name: Mutex::new(String::new()),
                 sent_frames: AtomicU64::new(0),
@@ -273,25 +294,92 @@ pub fn start(config: StartConfig) {
     });
 }
 
+/// Update the camera list, keeping `Hello.cameras` refreshable (G08).
+/// Before `start()`, the list is staged in `INITIAL_CAMERAS`; afterwards a
+/// changed list restarts `Sender` so subsequent handshakes advertise it.
 pub fn set_cameras(cameras: Vec<CameraInfo>) {
-    if let Some(phone) = PHONE.get() {
-        let names: Vec<SharedString> = cameras
-            .iter()
-            .map(|camera| SharedString::from(camera.label.as_str()))
-            .collect();
-        let count = cameras.len();
-        phone.settings.lock().unwrap().cameras = cameras;
-        phone.update(move |ui| {
-            ui.set_camera_names(ModelRc::new(VecModel::from(names)));
-            ui.set_selected_camera(0);
-        });
-        if count == 0 {
-            phone.update(|ui| ui.set_status("No camera was found on this phone".into()));
+    let Some(phone) = PHONE.get() else {
+        *INITIAL_CAMERAS.lock().unwrap() = cameras;
+        return;
+    };
+    {
+        let mut settings = phone.settings.lock().unwrap();
+        if settings.cameras == cameras {
+            return;
         }
+        settings.cameras = cameras;
+        if settings.camera >= settings.cameras.len() {
+            settings.camera = 0;
+        }
+    }
+    let (names, selected): (Vec<SharedString>, i32) = {
+        let settings = phone.settings.lock().unwrap();
+        (
+            settings
+                .cameras
+                .iter()
+                .map(|camera| SharedString::from(camera.label.as_str()))
+                .collect(),
+            settings.camera as i32,
+        )
+    };
+    let count = names.len();
+    log_to_logcat(
+        tracing::Level::INFO,
+        &format!("set_cameras: {count} cameras: {}", names.join(", ")),
+    );
+    phone.update(move |ui| {
+        ui.set_camera_names(ModelRc::new(VecModel::from(names)));
+        ui.set_selected_camera(selected);
+    });
+    if count == 0 {
+        report_error("no_cameras", "No camera was found on this phone");
+    } else if phone.sender.lock().unwrap().is_some() {
+        let handle = phone.runtime.handle().clone();
+        let phone = phone.clone();
+        handle.spawn(async move {
+            phone.restart_sender().await;
+        });
+    }
+}
+
+/// Refresh the LAN IP advertised over mDNS when the phone's network changes.
+/// `SenderConfig::bind` stays `0.0.0.0:DEFAULT_PORT`; only the advertised
+/// address (and the UI display) change.
+pub fn set_address(address: IpAddr) {
+    let Some(phone) = PHONE.get() else {
+        return;
+    };
+    {
+        let mut advertised = phone.advertise_address.lock().unwrap();
+        if *advertised == address {
+            return;
+        }
+        *advertised = address;
+    }
+    let text = address.to_string();
+    log_to_logcat(
+        tracing::Level::INFO,
+        &format!("set_address: advertising {text}"),
+    );
+    phone.update(move |ui| {
+        ui.set_address(text.into());
+        ui.set_port(i32::from(DEFAULT_PORT));
+    });
+    if phone.sender.lock().unwrap().is_some() {
+        let handle = phone.runtime.handle().clone();
+        let phone = phone.clone();
+        handle.spawn(async move {
+            phone.restart_sender().await;
+        });
     }
 }
 
 pub fn set_codec_config(data: Vec<u8>) {
+    log_to_logcat(
+        tracing::Level::INFO,
+        &format!("set_codec_config: {} bytes", data.len()),
+    );
     if let Some(phone) = PHONE.get()
         && let Some(sender) = phone.sender.lock().unwrap().as_ref()
     {
@@ -299,12 +387,14 @@ pub fn set_codec_config(data: Vec<u8>) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn push_video(data: &[u8], timestamp_us: u64, keyframe: bool, rotation: u16, mirror: bool) {
+/// `timestamp_us` from MediaCodec is on the camera clock; `Sender::push_video`
+/// uses `capture_us` for latency stats, which must share `clock::monotonic_us()`
+/// with the receiver clock offset. Use that clock for the capture timestamp.
+pub fn push_video(data: &[u8], keyframe: bool, rotation: u16, mirror: bool) {
     if let Some(phone) = PHONE.get()
         && let Some(sender) = phone.sender.lock().unwrap().as_ref()
     {
-        match sender.push_video(data, timestamp_us, keyframe, rotation, mirror) {
+        match sender.push_video(data, monotonic_us(), keyframe, rotation, mirror) {
             Ok(()) => {
                 phone.sent_frames.fetch_add(1, Ordering::Relaxed);
                 phone
@@ -316,12 +406,30 @@ pub fn push_video(data: &[u8], timestamp_us: u64, keyframe: bool, rotation: u16,
     }
 }
 
-pub fn push_audio(data: &[u8], timestamp_us: u64) {
-    if let Some(phone) = PHONE.get()
-        && let Some(sender) = phone.sender.lock().unwrap().as_ref()
-        && let Err(err) = sender.push_audio(data, timestamp_us)
-    {
-        tracing::debug!(%err, "an audio frame was not queued");
+/// Bridge errors from Kotlin (G10). Core v2 `Sender` has no public
+/// `report_error`; surface to the phone UI and logcat (adb-visible).
+pub fn report_error(code: &str, message: &str) {
+    tracing::error!(code, %message, "the Android camera service reported an error");
+    log_to_logcat(
+        tracing::Level::ERROR,
+        &format!("report_error: {code}: {message}"),
+    );
+    if let Some(phone) = PHONE.get() {
+        let status = format!("{message} ({code})");
+        phone.update(move |ui| ui.set_status(status.into()));
+    }
+}
+
+pub fn report_permission_result(granted: bool) {
+    if granted {
+        if let Some(phone) = PHONE.get() {
+            phone.update(|ui| ui.set_status("Camera permission granted".into()));
+        }
+    } else {
+        report_error(
+            "camera_permission_denied",
+            "Camera permission denied; grant CAMERA to stream",
+        );
     }
 }
 
@@ -329,11 +437,8 @@ pub fn run_ui() {
     let ui = AppWindow::new().expect("the window can be created");
     if let Some(phone) = PHONE.get() {
         *phone.ui.lock().unwrap() = Some(ui.as_weak());
-        let address = phone.config.address.to_string();
-        let (code, running) = match phone.sender.lock().unwrap().as_ref() {
-            Some(sender) => (sender.pairing_code(), true),
-            None => ("------".to_string(), false),
-        };
+        let address = phone.advertise_address.lock().unwrap().to_string();
+        let running = phone.sender.lock().unwrap().is_some();
         let stream = phone.stream.lock().unwrap().clone();
         let streaming = stream.is_some();
         let stats = stream.as_ref().map(summary).unwrap_or_default();
@@ -351,9 +456,9 @@ pub fn run_ui() {
         };
         phone.update(move |ui| {
             ui.set_address(address.into());
+            ui.set_port(i32::from(DEFAULT_PORT));
             ui.set_running(running);
             ui.set_streaming(streaming);
-            ui.set_code(code.into());
             ui.set_client_name(client_name.into());
             ui.set_stats(stats.into());
             ui.set_camera_names(ModelRc::new(VecModel::from(names)));
@@ -423,6 +528,18 @@ impl Phone {
         settings.cameras.get(settings.camera).cloned()
     }
 
+    fn broadcast_state(&self) {
+        let mut state = self.camera_state.lock().unwrap().clone();
+        if state.camera_id.is_empty()
+            && let Some(camera) = self.camera()
+        {
+            state.camera_id = camera.id;
+        }
+        if let Some(sender) = self.sender.lock().unwrap().as_ref() {
+            sender.send_camera_state(state);
+        }
+    }
+
     fn refresh_clients(&self) {
         let items: Vec<ClientItem> = self
             .clients
@@ -468,10 +585,18 @@ impl Phone {
     }
 
     fn torch_changed(&self, on: bool) {
+        self.camera_state.lock().unwrap().torch = on;
         bridge::set_torch(on);
+        self.update(move |ui| ui.set_torch(on));
+        self.broadcast_state();
     }
 
     async fn serve(self: &Arc<Self>) -> shuttercast_core::Result<()> {
+        let _lifecycle = self.lifecycle.lock().await;
+        self.serve_locked().await
+    }
+
+    async fn serve_locked(self: &Arc<Self>) -> shuttercast_core::Result<()> {
         let identity = self
             .identity
             .lock()
@@ -506,15 +631,17 @@ impl Phone {
             }],
             audio: vec![],
             advertise: true,
-            advertise_address: Some(self.config.address),
+            // G39: never advertise 0.0.0.0 when Wi-Fi is off; USB still works.
+            advertise_address: {
+                let address = *self.advertise_address.lock().unwrap();
+                (!address.is_unspecified()).then_some(address)
+            },
         };
         let mut sender = Sender::start(config).await?;
         let events = sender.take_events().expect("the sender has an event queue");
-        let code = sender.pairing_code();
         *self.sender.lock().unwrap() = Some(sender);
-        self.update(move |ui| {
+        self.update(|ui| {
             ui.set_running(true);
-            ui.set_code(code.into());
             ui.set_status("Waiting for a computer to connect".into());
         });
         let phone = self.clone();
@@ -522,6 +649,24 @@ impl Phone {
             phone.events(events).await;
         });
         Ok(())
+    }
+
+    async fn restart_sender(self: &Arc<Self>) {
+        let _lifecycle = self.lifecycle.lock().await;
+        let previous = self.sender.lock().unwrap().take();
+        if let Some(mut sender) = previous {
+            sender.stop();
+            // Let the old accept_loop release the control port before rebinding.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        if let Err(err) = self.serve_locked().await {
+            tracing::error!(%err, "the sender could not restart after a settings change");
+            let message = format!("{err}");
+            self.update(move |ui| {
+                ui.set_running(false);
+                ui.set_status(message.into());
+            });
+        }
     }
 
     async fn events(
@@ -551,6 +696,18 @@ impl Phone {
                     });
                 }
                 SenderEvent::StreamStarted(video, _) => {
+                    log_to_logcat(
+                        tracing::Level::INFO,
+                        &format!(
+                            "StreamStarted: {}x{}@{} {}kbps quality={} codec={:?}",
+                            video.width,
+                            video.height,
+                            video.fps,
+                            video.bitrate_kbps,
+                            video.quality.as_str(),
+                            video.codec
+                        ),
+                    );
                     let stats = summary(&video);
                     *self.stream.lock().unwrap() = Some(video);
                     self.sent_frames.store(0, Ordering::Relaxed);
@@ -563,8 +720,10 @@ impl Phone {
                         ui.set_stats(stats.into());
                         ui.set_live_stats("Starting the camera…".into());
                     });
-                    let (width, height, fps, bitrate) = self.stream_parameters();
-                    bridge::start_camera(width, height, fps, bitrate, &camera);
+                    let (width, height, fps, bitrate, quality) = self.stream_parameters();
+                    bridge::start_camera(width, height, fps, bitrate, &camera, quality);
+                    self.camera_state.lock().unwrap().camera_id = camera;
+                    self.broadcast_state();
                     self.spawn_live_stats(generation);
                 }
                 SenderEvent::StreamStopped => {
@@ -581,26 +740,44 @@ impl Phone {
                 SenderEvent::KeyframeRequested => bridge::request_keyframe(),
                 SenderEvent::BitrateChanged(kbps) => bridge::set_bitrate(kbps),
                 SenderEvent::SetCamera(camera_id) => {
-                    {
+                    let index = {
                         let mut settings = self.settings.lock().unwrap();
-                        if let Some(index) = settings
+                        let found = settings
                             .cameras
                             .iter()
-                            .position(|camera| camera.id == camera_id)
-                        {
+                            .position(|camera| camera.id == camera_id);
+                        if let Some(index) = found {
                             settings.camera = index;
                         }
+                        found
+                    };
+                    if let Some(index) = index {
+                        self.camera_state.lock().unwrap().camera_id = camera_id;
+                        self.update(move |ui| ui.set_selected_camera(index as i32));
+                        self.restart_camera();
+                        self.broadcast_state();
                     }
-                    self.restart_camera();
                 }
                 SenderEvent::SetTorch(on) => {
+                    self.camera_state.lock().unwrap().torch = on;
                     bridge::set_torch(on);
                     self.update(move |ui| ui.set_torch(on));
+                    self.broadcast_state();
                 }
-                SenderEvent::SetZoom(factor) => bridge::set_zoom(factor),
-                SenderEvent::SetMirror(on) => bridge::set_mirror(on),
+                SenderEvent::SetZoom(factor) => {
+                    self.camera_state.lock().unwrap().zoom = factor;
+                    bridge::set_zoom(factor);
+                    self.broadcast_state();
+                }
+                SenderEvent::SetMirror(on) => {
+                    self.camera_state.lock().unwrap().mirror = on;
+                    bridge::set_mirror(on);
+                    self.broadcast_state();
+                }
                 SenderEvent::SetRotation(quarter_turns) => {
-                    bridge::set_rotation(u16::from(quarter_turns) * 90)
+                    self.camera_state.lock().unwrap().rotation = u16::from(quarter_turns) * 90;
+                    bridge::set_rotation(u16::from(quarter_turns) * 90);
+                    self.broadcast_state();
                 }
             }
         }
@@ -635,35 +812,57 @@ impl Phone {
         });
     }
 
-    fn stream_parameters(&self) -> (u32, u32, u32, u32) {
+    fn stream_parameters(&self) -> (u32, u32, u32, u32, QualityProfile) {
         let stream = self.stream.lock().unwrap();
         match stream.as_ref() {
-            Some(video) => (video.width, video.height, video.fps, video.bitrate_kbps),
-            None => (0, 0, 0, 0),
+            Some(video) => (
+                video.width,
+                video.height,
+                video.fps,
+                video.bitrate_kbps,
+                video.quality,
+            ),
+            None => (0, 0, 0, 0, QualityProfile::default()),
         }
     }
 
     fn restart_camera(&self) {
         if self.stream.lock().unwrap().is_some() {
-            let (width, height, fps, bitrate) = self.stream_parameters();
+            let (width, height, fps, bitrate, quality) = self.stream_parameters();
             let camera = self.camera().map(|camera| camera.id).unwrap_or_default();
             bridge::stop_camera();
-            bridge::start_camera(width, height, fps, bitrate, &camera);
+            bridge::start_camera(width, height, fps, bitrate, &camera, quality);
         }
     }
 
-    fn settings_changed(&self) {
-        let Some(ui) = self
-            .ui
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(slint::Weak::upgrade)
-        else {
+    /// G43: drop `ui.lock()` before `Weak::upgrade`, read the selection without
+    /// holding locks across JNI, and dispatch the camera restart onto the Tokio
+    /// runtime instead of calling `Commands` synchronously on the UI thread.
+    fn settings_changed(self: &Arc<Self>) {
+        let weak = { self.ui.lock().unwrap().clone() };
+        let Some(ui) = weak.and_then(|weak| weak.upgrade()) else {
             return;
         };
-        self.settings.lock().unwrap().camera = ui.get_selected_camera().max(0) as usize;
-        self.restart_camera();
+        let selected = ui.get_selected_camera().max(0) as usize;
+        drop(ui);
+        let handle = self.runtime.handle().clone();
+        let phone = Arc::clone(self);
+        handle.spawn(async move {
+            let camera_id = {
+                let mut settings = phone.settings.lock().unwrap();
+                if settings.camera == selected || selected >= settings.cameras.len() {
+                    return;
+                }
+                settings.camera = selected;
+                settings.cameras[selected].id.clone()
+            };
+            phone.camera_state.lock().unwrap().camera_id = camera_id;
+            phone.update(move |ui| {
+                ui.set_selected_camera(selected as i32);
+            });
+            phone.restart_camera();
+            phone.broadcast_state();
+        });
     }
 
     fn shutdown(&self) {
@@ -673,12 +872,14 @@ impl Phone {
         }
         *self.stream.lock().unwrap() = None;
         self.prompts.clear();
-        bridge::stop_camera();
+        let handle = self.runtime.handle().clone();
+        handle.spawn(async move {
+            bridge::stop_camera();
+        });
         self.update(|ui| {
             ui.set_running(false);
             ui.set_streaming(false);
             ui.set_torch(false);
-            ui.set_code("------".into());
             ui.set_stats("".into());
             ui.set_live_stats("".into());
             ui.set_status("Stopped".into());

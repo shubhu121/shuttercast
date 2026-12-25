@@ -141,6 +141,8 @@ pub struct SenderStats {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub dropped_frames: u64,
+    #[serde(default)]
+    pub capture_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -245,7 +247,7 @@ mod tests {
     fn sample_messages() -> Vec<Message> {
         vec![
             Message::Hello(Hello {
-                protocol: 1,
+                protocol: crate::PROTOCOL_VERSION,
                 device_id: "00112233445566778899aabbccddeeff".into(),
                 device_name: "Pixel 9".into(),
                 model: "Pixel 9".into(),
@@ -256,6 +258,7 @@ mod tests {
                     label: "Back".into(),
                     facing: Facing::Back,
                     rotation: 90,
+                    targets: Vec::new(),
                 }],
                 video: vec![VideoCapability {
                     codec: VideoCodec::H264,
@@ -272,7 +275,7 @@ mod tests {
             Message::PairRequest(PairRequest {
                 client_id: "client".into(),
                 client_name: "Workstation".into(),
-                protocol: 1,
+                protocol: crate::PROTOCOL_VERSION,
             }),
             Message::PairResult(PairResult {
                 approved: false,
@@ -287,10 +290,11 @@ mod tests {
                     bitrate_kbps: 4000,
                     gop_seconds: 1.0,
                     low_latency: true,
+                    quality: Default::default(),
                 },
                 audio: None,
-                transport: Transport::Udp,
-                media_port: 50000,
+                transport: Transport::Usb,
+                media_port: crate::MEDIA_PORT_USB,
             }),
             Message::StreamReady(StreamReady {
                 session_id: 7,
@@ -333,6 +337,7 @@ mod tests {
                 fps: 30,
                 bitrate_kbps: 4100,
                 dropped_frames: 2,
+                capture_us: Some(1_700_000_000_123_456),
             }),
             Message::Error(ErrorMessage {
                 code: "busy".into(),
@@ -348,6 +353,72 @@ mod tests {
             let bytes = encode(&message).unwrap();
             assert_eq!(decode(&bytes).unwrap(), message, "{message:?}");
         }
+    }
+
+    #[test]
+    fn usb_transport_and_optional_capture_us_round_trip() {
+        let usb = Message::StartStream(StartStream {
+            video: VideoConfig {
+                codec: VideoCodec::H264,
+                width: 1280,
+                height: 720,
+                fps: 30,
+                bitrate_kbps: 4000,
+                gop_seconds: 1.0,
+                low_latency: true,
+                quality: Default::default(),
+            },
+            audio: None,
+            transport: Transport::Usb,
+            media_port: crate::MEDIA_PORT_USB,
+        });
+        assert_eq!(decode(&encode(&usb).unwrap()).unwrap(), usb);
+
+        let stats = SenderStats {
+            fps: 60,
+            bitrate_kbps: 8000,
+            dropped_frames: 0,
+            capture_us: Some(42_000),
+        };
+        let bytes = encode(&Message::Stats(stats.clone())).unwrap();
+        assert_eq!(decode(&bytes).unwrap(), Message::Stats(stats));
+    }
+
+    #[test]
+    fn legacy_sender_stats_without_capture_us_decode_as_none() {
+        let legacy = SenderStats {
+            fps: 30,
+            bitrate_kbps: 2000,
+            dropped_frames: 1,
+            capture_us: None,
+        };
+        let entries = vec![
+            (
+                ciborium::value::Value::Text("fps".into()),
+                ciborium::value::Value::Integer(30.into()),
+            ),
+            (
+                ciborium::value::Value::Text("bitrate_kbps".into()),
+                ciborium::value::Value::Integer(2000.into()),
+            ),
+            (
+                ciborium::value::Value::Text("dropped_frames".into()),
+                ciborium::value::Value::Integer(1.into()),
+            ),
+        ];
+        let value = ciborium::value::Value::Map(vec![(
+            ciborium::value::Value::Text("stats".into()),
+            ciborium::value::Value::Map(entries),
+        )]);
+        let mut bytes = Vec::new();
+        ciborium::into_writer(&value, &mut bytes).unwrap();
+        assert_eq!(
+            decode(&bytes).unwrap(),
+            Message::Stats(SenderStats {
+                capture_us: None,
+                ..legacy
+            })
+        );
     }
 
     #[test]

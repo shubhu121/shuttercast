@@ -44,8 +44,14 @@ toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[profile.dev]
+# Keep `cargo run` / debug builds realtime-capable (the preview/render loops
+# are Rust code and are unusably slow at opt-level 0 on this 2-core laptop).
+opt-level = 2
+
 [profile.dev.package."*"]
 debug = false
+opt-level = 0
 
 [profile.release]
 opt-level = 3

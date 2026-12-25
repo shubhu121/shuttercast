@@ -94,11 +94,11 @@ export component AppWindow inherits Window {
     background: #0d0f14;
 
     in-out property <string> status: "Starting…";
-    in-out property <string> code: "------";
     in-out property <bool> running: false;
     in-out property <bool> streaming: false;
     in-out property <string> client-name: "";
     in-out property <string> address: "";
+    in-out property <int> port: 4747;
     in-out property <string> stats: "";
     in-out property <string> live-stats: "";
     in-out property <[string]> camera-names: [];
@@ -175,21 +175,32 @@ export component AppWindow inherits Window {
                 spacing: 6px;
                 alignment: center;
                 Text {
-                    text: "PAIRING CODE";
+                    text: root.address != "" && root.address != "0.0.0.0"
+                        ? "CONNECT TO THIS PHONE"
+                        : "NO WI-FI / LAN";
                     font-size: 11px;
                     font-weight: 600;
                     color: #5d6578;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: root.code;
-                    font-size: 44px;
+                    text: root.address != "" && root.address != "0.0.0.0" ? root.address : "—";
+                    font-size: 28px;
                     font-weight: 700;
                     color: #4f8cff;
                     horizontal-alignment: center;
                 }
                 Text {
-                    text: "Your computer shows this code the first time it connects, then asks you to allow it.";
+                    text: "Port " + root.port;
+                    font-size: 20px;
+                    font-weight: 600;
+                    color: #e6e9ef;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.address != "" && root.address != "0.0.0.0"
+                        ? "Enter this address and port on your computer to connect over Wi-Fi."
+                        : "Connect this phone to Wi-Fi, or use USB with adb on port " + root.port + ".";
                     font-size: 12px;
                     color: #8b93a7;
                     horizontal-alignment: center;
@@ -301,12 +312,6 @@ export component AppWindow inherits Window {
                     wrap: word-wrap;
                 }
             }
-        }
-        Text {
-            text: root.address != "" ? "This phone is at " + root.address : "Connect to Wi-Fi to stream";
-            color: #5d6578;
-            font-size: 12px;
-            horizontal-alignment: center;
         }
     }
 

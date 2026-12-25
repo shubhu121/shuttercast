@@ -20,6 +20,7 @@ pub use sender::{
     ApprovalPolicy, ClientApproval, MemoryClientApproval, Sender, SenderConfig, SenderEvent,
 };
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const DEFAULT_PORT: u16 = 4747;
+pub const MEDIA_PORT_USB: u16 = 4748;
 pub const MDNS_SERVICE_TYPE: &str = "_shuttercast._udp.local.";

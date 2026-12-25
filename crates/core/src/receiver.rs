@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio_rustls::TlsConnector;
@@ -16,21 +18,40 @@ use crate::control::{
     RECORD_MEDIA, RecordReader, SenderStats, SetCamera, SetMirror, SetRotation, SetTorch, SetZoom,
     StartStream,
 };
-use crate::crypto::{self, MediaKey};
+use crate::crypto::{self, DOMAIN_ECHO, DOMAIN_MEDIA, DOMAIN_PROBE, MediaKey};
 use crate::error::{Error, Result};
 use crate::packet::{
-    Depacketizer, Frame, HEADER_LEN, Header, Kind, MAX_TCP_PAYLOAD, MAX_UDP_PAYLOAD, Packet,
+    Depacketizer, FRAME_ID_MASK, Frame, HEADER_LEN, Header, Kind, MAX_USB_PAYLOAD, PROBE_SEQ_BIT,
 };
 use crate::session::Transport;
 use crate::tls;
 
-const FRAME_QUEUE: usize = 4;
-const ASSEMBLE_TIMEOUT: Duration = Duration::from_millis(30);
+/// Headroom for 84 KB IDR bursts (70-90 fragments each) before downstream
+/// frame draining backpressures the depacketizer. The 30 ms UDP reassembly
+/// budget is unchanged; overflow still resets and requests a keyframe.
+const FRAME_QUEUE: usize = 24;
+/// UDP keeps the frozen 30 ms reassembly budget from the v2 specification.
+const ASSEMBLE_TIMEOUT_UDP: Duration = Duration::from_millis(30);
+/// USB bulk over `adb forward` serialises ~70-90 x 1231 B fragments for each
+/// forced IDR; the UDP budget expires those frames before their marker arrives.
+/// The USB budget adapts to observed RTT and frame assembly time within these
+/// bounds; both the 10 ms poll task and the bulk read loop share it.
+const ASSEMBLE_TIMEOUT_USB_MIN: Duration = Duration::from_millis(150);
+const ASSEMBLE_TIMEOUT_USB_MAX: Duration = Duration::from_millis(400);
+const ASSEMBLE_TIMEOUT_USB_INITIAL: Duration = Duration::from_millis(200);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
 const KEYFRAME_REQUEST_INTERVAL: Duration = Duration::from_millis(500);
 const FEEDBACK_INTERVAL: Duration = Duration::from_millis(500);
 const PROBE_EVERY_TICKS: u32 = 2;
 const PUBLISH_INTERVAL: Duration = Duration::from_millis(250);
+const CLOSE_TIMEOUT: Duration = Duration::from_millis(200);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(130);
+/// Reject probe/Pong samples and capture-derived latencies beyond 10 s as
+/// stale or from a different clock epoch / session.
+const MAX_RTT_US: u64 = 10_000_000;
+const MAX_LATENCY_US: i64 = 10_000_000;
+/// Max v2 wire packet: `13 + 1200 + 16 = 1229` bytes.
+const MAX_WIRE_PACKET: usize = HEADER_LEN + MAX_USB_PAYLOAD + crypto::TAG_LEN;
 
 pub trait TrustStore: Send + Sync {
     fn pinned_fingerprint(&self, device_id: &str) -> Option<[u8; 32]>;
@@ -66,6 +87,9 @@ pub struct ReceiverConfig {
 pub struct ConnectOptions {
     pub addr: SocketAddr,
     pub transport: Transport,
+    /// Required for `Transport::Usb`: the TCP endpoint carrying `u16_be`-prefixed
+    /// sealed media packets (typically `127.0.0.1:MEDIA_PORT_USB` via adb forward).
+    pub media_addr: Option<SocketAddr>,
     pub video: crate::session::VideoConfig,
     pub audio: Option<crate::session::AudioConfig>,
     pub timeout: Duration,
@@ -121,6 +145,13 @@ impl Commands {
     }
 }
 
+/// Both exporter keys plus the per-TLS-connection `StartStream` epoch.
+struct Keys {
+    s2r: Arc<MediaKey>,
+    r2s: Arc<MediaKey>,
+    epoch: Arc<AtomicU8>,
+}
+
 pub struct Receiver {
     commands: mpsc::UnboundedSender<Message>,
     frames: Option<mpsc::Receiver<Frame>>,
@@ -128,6 +159,8 @@ pub struct Receiver {
     stats: Arc<Mutex<ReceiverStats>>,
     depacketizer: Arc<Mutex<Depacketizer>>,
     hello: Hello,
+    /// Local UDP port (UDP transport) or peer USB bulk port (USB transport).
+    media_port: u16,
     closed: watch::Sender<bool>,
 }
 
@@ -140,6 +173,11 @@ impl Receiver {
     where
         F: FnOnce(&Hello, &str) -> PairingDecision,
     {
+        if options.transport == Transport::Usb && options.media_addr.is_none() {
+            return Err(Error::Protocol(
+                "media_addr is required for Transport::Usb".into(),
+            ));
+        }
         let (client_config, seen) = tls::client_config()?;
         let tcp = tokio::time::timeout(options.timeout, TcpStream::connect(options.addr))
             .await
@@ -156,8 +194,12 @@ impl Receiver {
             .1
             .export_keying_material([0u8; 32], crypto::EXPORTER_LABEL, None)
             .map_err(|err| Error::Tls(err.to_string()))?;
-        let (sender_to_receiver, _) = crypto::derive_keys(&secret)?;
-        let key = Arc::new(sender_to_receiver);
+        let (key_s2r, key_r2s) = crypto::derive_keys(&secret)?;
+        let keys = Arc::new(Keys {
+            s2r: Arc::new(key_s2r),
+            r2s: Arc::new(key_r2s),
+            epoch: Arc::new(AtomicU8::new(0)),
+        });
 
         let (mut reader, mut writer) = tokio::io::split(tls);
         let mut records = RecordReader::new();
@@ -232,11 +274,13 @@ impl Receiver {
                 };
                 Some(Arc::new(UdpSocket::bind(bind).await?))
             }
+            Transport::Usb => None,
+            #[allow(deprecated)]
             Transport::Tcp => None,
         };
         let media_port = match &udp {
             Some(socket) => socket.local_addr()?.port(),
-            None => 0,
+            None => options.media_addr.map_or(0, |addr| addr.port()),
         };
         let start = StartStream {
             video: options.video,
@@ -256,13 +300,28 @@ impl Receiver {
                 )));
             }
         };
+        if !ready.encrypted {
+            return Err(Error::Protocol(
+                "protocol v2 requires authenticated media".into(),
+            ));
+        }
 
         let (commands, commands_rx) = mpsc::unbounded_channel();
         let (frames_tx, frames_rx) = mpsc::channel(FRAME_QUEUE);
         let (events, events_rx) = mpsc::unbounded_channel();
         let (closed, _closed_rx) = watch::channel(false);
         let stats = Arc::new(Mutex::new(ReceiverStats::default()));
-        let destination = SocketAddr::new(options.addr.ip(), ready.media_port);
+        // Fresh `(capture_us, desktop arrival monotonic_us)` from the sender's
+        // `SenderStats`; shared because UDP's `run_control` has no pipeline.
+        let capture_sample: Arc<Mutex<Option<(u64, u64)>>> = Arc::new(Mutex::new(None));
+        let last_probe_t1 = Arc::new(AtomicU64::new(0));
+        let last_ping_t1 = Arc::new(AtomicU64::new(0));
+        let destination = match options.transport {
+            Transport::Udp => Some(SocketAddr::new(options.addr.ip(), ready.media_port)),
+            Transport::Usb => options.media_addr,
+            #[allow(deprecated)]
+            Transport::Tcp => None,
+        };
 
         let _ = events.send(ReceiverEvent::StreamStarted {
             session_id: ready.session_id,
@@ -279,49 +338,70 @@ impl Receiver {
             commands.clone(),
             stats.clone(),
             udp.clone(),
-            if udp.is_some() {
-                Some(destination)
-            } else {
-                None
-            },
+            destination,
             ready.session_id,
+            keys.clone(),
+            last_probe_t1.clone(),
+            last_ping_t1.clone(),
             closed.subscribe(),
         ));
-        let largest_fragment = if ready.encrypted {
-            MAX_UDP_PAYLOAD + crypto::TAG_LEN
-        } else {
-            MAX_TCP_PAYLOAD
+        #[allow(deprecated)]
+        let assemble_timeout = match options.transport {
+            Transport::Udp => ASSEMBLE_TIMEOUT_UDP,
+            Transport::Usb | Transport::Tcp => ASSEMBLE_TIMEOUT_USB_INITIAL,
         };
         let depacketizer = Arc::new(Mutex::new(Depacketizer::with_max_payload(
-            ASSEMBLE_TIMEOUT,
-            largest_fragment,
+            assemble_timeout,
+            MAX_USB_PAYLOAD,
         )));
-        let pipeline = Pipeline::new(
+        let pipeline = Arc::new(Mutex::new(Pipeline::new(
             ready.session_id,
-            ready.encrypted,
+            keys.clone(),
             depacketizer.clone(),
             frames_tx,
             commands.clone(),
             stats.clone(),
-        );
-        let tcp_pipeline = match udp {
-            Some(socket) => {
+            capture_sample.clone(),
+            last_probe_t1.clone(),
+            last_ping_t1.clone(),
+            assemble_timeout,
+        )));
+        let control_pipeline = match options.transport {
+            Transport::Udp => {
+                let socket = udp.expect("udp socket is bound for Udp transport");
                 tokio::spawn(run_udp(
                     socket,
-                    key,
                     pipeline,
                     options.addr.ip(),
                     closed.subscribe(),
                 ));
                 None
             }
-            None => Some(pipeline),
+            Transport::Usb => {
+                let media_addr = options.media_addr.expect("checked above");
+                tokio::spawn(run_usb_bulk(
+                    media_addr,
+                    timeout,
+                    assemble_timeout,
+                    pipeline.clone(),
+                    events.clone(),
+                    closed.clone(),
+                    closed.subscribe(),
+                ));
+                Some(pipeline)
+            }
+            #[allow(deprecated)]
+            Transport::Tcp => Some(pipeline),
         };
         tokio::spawn(run_control(
             reader,
             records,
-            tcp_pipeline,
+            control_pipeline,
             events,
+            capture_sample,
+            last_probe_t1,
+            last_ping_t1,
+            keys,
             closed.clone(),
             closed.subscribe(),
         ));
@@ -333,12 +413,19 @@ impl Receiver {
             stats,
             depacketizer,
             hello,
+            media_port,
             closed,
         })
     }
 
     pub fn hello(&self) -> &Hello {
         &self.hello
+    }
+
+    /// Local UDP port or connected USB bulk port of the active stream (`0` for legacy TCP).
+    #[doc(hidden)]
+    pub fn media_port(&self) -> u16 {
+        self.media_port
     }
 
     pub fn take_frames(&mut self) -> Option<mpsc::Receiver<Frame>> {
@@ -428,57 +515,102 @@ where
 
 struct Pipeline {
     session_id: u32,
-    encrypted: bool,
+    keys: Arc<Keys>,
     depacketizer: Arc<Mutex<Depacketizer>>,
     frames: mpsc::Sender<Frame>,
     commands: mpsc::UnboundedSender<Message>,
     stats: Arc<Mutex<ReceiverStats>>,
+    capture_sample: Arc<Mutex<Option<(u64, u64)>>>,
+    last_probe_t1: Arc<AtomicU64>,
+    last_ping_t1: Arc<AtomicU64>,
+    /// Reusable ciphertext scratch for the legacy TLS record media path
+    /// (`RecordReader::read` exposes only an immutable slice).
+    media_scratch: Vec<u8>,
+    probe_scratch: Vec<u8>,
     last_keyframe_request: Option<Instant>,
-    last_arrival: Option<(u32, Instant)>,
+    last_arrival: Option<(u16, Instant)>,
+    last_pts90: Option<u64>,
     jitter_us: f64,
     clock_offset_us: Option<i64>,
     best_rtt_us: Option<u64>,
+    last_capture_us: Option<u64>,
+    /// Receiver `monotonic_us()` when `last_capture_us` arrived from a
+    /// `SenderStats` message. Latency is computed against this arrival time,
+    /// never against a later `monotonic_us()`: `capture_us` is the sender's
+    /// last frame timestamp before the 1 Hz stats tick, so recomputing on the
+    /// 250 ms publish ticker inflated it by up to one full stats interval.
+    last_capture_arrived_us: Option<u64>,
     clock_samples: u32,
     latency_us: u32,
     bytes_in_window: u64,
     frames_in_window: u64,
     window_start: Instant,
     last_publish: Instant,
+    /// USB/bulk reassembly adapts to RTT and observed frame assembly duration;
+    /// UDP stays at the fixed 30 ms budget.
+    adaptive_timeout: bool,
+    assemble_timeout: Duration,
+    assembly_start: Option<(u16, Instant)>,
+    smoothed_assembly_us: f64,
 }
 
 impl Pipeline {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         session_id: u32,
-        encrypted: bool,
+        keys: Arc<Keys>,
         depacketizer: Arc<Mutex<Depacketizer>>,
         frames: mpsc::Sender<Frame>,
         commands: mpsc::UnboundedSender<Message>,
         stats: Arc<Mutex<ReceiverStats>>,
+        capture_sample: Arc<Mutex<Option<(u64, u64)>>>,
+        last_probe_t1: Arc<AtomicU64>,
+        last_ping_t1: Arc<AtomicU64>,
+        assemble_timeout: Duration,
     ) -> Self {
         let now = Instant::now();
         Self {
             session_id,
-            encrypted,
+            keys,
             depacketizer,
             frames,
             commands,
             stats,
+            capture_sample,
+            last_probe_t1,
+            last_ping_t1,
+            media_scratch: Vec::with_capacity(MAX_USB_PAYLOAD + crypto::TAG_LEN),
+            probe_scratch: Vec::with_capacity(16),
             last_keyframe_request: None,
             last_arrival: None,
+            last_pts90: None,
             jitter_us: 0.0,
             clock_offset_us: None,
             best_rtt_us: None,
+            last_capture_us: None,
+            last_capture_arrived_us: None,
             clock_samples: 0,
             latency_us: 0,
             bytes_in_window: 0,
             frames_in_window: 0,
             window_start: now,
             last_publish: now,
+            adaptive_timeout: assemble_timeout > ASSEMBLE_TIMEOUT_UDP,
+            assemble_timeout,
+            assembly_start: None,
+            smoothed_assembly_us: 0.0,
         }
     }
 
-    fn handle_datagram(&mut self, datagram: &[u8], key: &MediaKey, now: Instant) {
-        let Ok(header) = Header::decode(datagram) else {
+    /// Decrypts `datagram[HEADER_LEN..]` in place in the caller's receive buffer.
+    fn handle_datagram(&mut self, datagram: &mut [u8], now: Instant) {
+        if datagram.len() < HEADER_LEN {
+            return;
+        }
+        let Ok(raw13) = <[u8; HEADER_LEN]>::try_from(&datagram[..HEADER_LEN]) else {
+            return;
+        };
+        let Ok(header) = Header::decode(&raw13) else {
             return;
         };
         if header.session_id != self.session_id {
@@ -487,92 +619,275 @@ impl Pipeline {
         match header.kind {
             Kind::Probe => self.handle_probe(&header, &datagram[HEADER_LEN..]),
             Kind::Video => {
-                let Ok(raw) = <[u8; HEADER_LEN]>::try_from(&datagram[..HEADER_LEN]) else {
+                let epoch = self.keys.epoch.load(Ordering::Relaxed);
+                let Ok(plain_len) = self.keys.s2r.open_in_place_slice(
+                    &raw13,
+                    &mut datagram[HEADER_LEN..],
+                    DOMAIN_MEDIA,
+                    epoch,
+                ) else {
                     return;
                 };
-                let mut payload = datagram[HEADER_LEN..].to_vec();
-                if self.encrypted && key.open(&raw, &mut payload).is_err() {
-                    return;
-                }
-                self.handle_video(&header, &payload, now);
+                self.handle_video(&header, &datagram[HEADER_LEN..HEADER_LEN + plain_len], now);
             }
             Kind::Audio => {}
         }
     }
 
+    /// Legacy sealed `RECORD_MEDIA` over TLS control (deprecated `Transport::Tcp`).
     fn handle_record(&mut self, bytes: &[u8], now: Instant) {
-        if bytes.len() > HEADER_LEN + MAX_TCP_PAYLOAD {
+        if bytes.len() < HEADER_LEN || bytes.len() > MAX_WIRE_PACKET {
             return;
         }
-        let Ok(packet) = Packet::decode(bytes) else {
+        let Ok(raw13) = <[u8; HEADER_LEN]>::try_from(&bytes[..HEADER_LEN]) else {
             return;
         };
-        if packet.header.session_id != self.session_id || packet.header.kind != Kind::Video {
+        let Ok(header) = Header::decode(&raw13) else {
+            return;
+        };
+        if header.session_id != self.session_id || header.kind != Kind::Video {
             return;
         }
-        self.handle_video(&packet.header, &packet.payload, now);
+        let epoch = self.keys.epoch.load(Ordering::Relaxed);
+        // Temporarily move the reusable scratch out so `handle_video(&mut self)`
+        // can borrow its decrypted prefix without a conflicting `self` borrow.
+        let mut scratch = std::mem::take(&mut self.media_scratch);
+        scratch.clear();
+        scratch.extend_from_slice(&bytes[HEADER_LEN..]);
+        let Ok(plain_len) =
+            self.keys
+                .s2r
+                .open_in_place_slice(&raw13, &mut scratch, DOMAIN_MEDIA, epoch)
+        else {
+            self.media_scratch = scratch;
+            return;
+        };
+        self.handle_video(&header, &scratch[..plain_len], now);
+        self.media_scratch = scratch;
     }
 
     fn handle_video(&mut self, header: &Header, payload: &[u8], now: Instant) {
         self.bytes_in_window += payload.len() as u64;
-        if let Some((last_timestamp, last_arrival)) = self.last_arrival {
-            let transit = now.saturating_duration_since(last_arrival).as_micros() as i64;
-            let delta = header.timestamp_us.wrapping_sub(last_timestamp) as i32 as i64;
-            self.jitter_us += ((transit - delta).abs() as f64 - self.jitter_us) / 16.0;
+        if let Some((last_ts16, last_arrival)) = self.last_arrival {
+            let transit = now.saturating_duration_since(last_arrival).as_micros() as f64;
+            let delta_us = f64::from(header.ts16.wrapping_sub(last_ts16)) * 1000.0 / 90.0;
+            self.jitter_us += ((transit - delta_us).abs() - self.jitter_us) / 16.0;
         }
-        self.last_arrival = Some((header.timestamp_us, now));
+        self.last_arrival = Some((header.ts16, now));
 
-        let frame = self.depacketizer.lock().unwrap().push(header, payload, now);
-        if let Some(frame) = &frame {
-            self.frames_in_window += 1;
-            if let Some(offset) = self.clock_offset_us {
-                let capture = frame.timestamp_us.wrapping_add(offset as u32);
-                let latency = (monotonic_us() as u32).wrapping_sub(capture);
-                if latency < (1 << 31) {
-                    self.latency_us = latency;
+        let frame_id = header.frame_id & FRAME_ID_MASK;
+        if self.assembly_start.is_none_or(|(id, _)| id != frame_id) {
+            self.assembly_start = Some((frame_id, now));
+        }
+
+        // One lock covers push, channel try_send (non-blocking), buffer
+        // recycling, reset and waiting_for_key. `update_assemble_timeout` and
+        // `request_keyframe` take `&mut self`, so they run after the guard drops.
+        let (delivered, rejected, waiting_for_key) = {
+            let mut depacketizer = self.depacketizer.lock().unwrap();
+            let mut frame = depacketizer.push(header, payload, now);
+            let delivered = frame.is_some();
+            let mut rejected = false;
+            if let Some(frame) = &mut frame {
+                if let Some((_, start)) = self.assembly_start.take() {
+                    let span = now.saturating_duration_since(start).as_micros() as f64;
+                    // Slow decay keeps the budget large enough for periodic large
+                    // IDRs without shrinking after a burst of small P-frames.
+                    self.smoothed_assembly_us = span.max(self.smoothed_assembly_us * 0.97);
                 }
+                let pts = frame.pts90(self.last_pts90);
+                self.last_pts90 = Some(pts);
+                // Re-encode extended PTS so downstream `Frame::pts90(previous)` recovers `pts`.
+                frame.ts16 = (pts & 0xFFFF) as u16;
+                self.frames_in_window += 1;
             }
-        }
-        let rejected = match frame {
-            Some(frame) => self.frames.try_send(frame).is_err(),
-            None => false,
+            if let Some(frame) = frame
+                && let Err(err) = self.frames.try_send(frame)
+            {
+                rejected = true;
+                depacketizer.recycle_assembly(err.into_inner().data);
+            }
+            if rejected {
+                depacketizer.reset();
+            }
+            (delivered, rejected, depacketizer.waiting_for_key())
         };
-        if rejected {
-            self.depacketizer.lock().unwrap().reset();
+        if delivered {
+            self.update_assemble_timeout();
         }
-        if self.depacketizer.lock().unwrap().waiting_for_key() {
+        if rejected || waiting_for_key {
             self.request_keyframe();
         }
+        self.poll_capture();
         self.publish(now);
     }
 
     fn handle_probe(&mut self, header: &Header, payload: &[u8]) {
-        if !header.is_echo() || payload.len() != 16 {
+        if !header.is_echo()
+            || header.session_id != self.session_id
+            || payload.len() != 16 + crypto::TAG_LEN
+            || header.seq < PROBE_SEQ_BIT
+        {
             return;
         }
-        let sent = u64::from_be_bytes(payload[..8].try_into().unwrap());
-        let server = u64::from_be_bytes(payload[8..].try_into().unwrap());
-        self.measure_clock(sent, server, monotonic_us());
+        let expected_t1 = self.last_probe_t1.load(Ordering::Relaxed);
+        if expected_t1 == 0 {
+            return;
+        }
+        let epoch = self.keys.epoch.load(Ordering::Relaxed);
+        self.probe_scratch.clear();
+        self.probe_scratch.extend_from_slice(payload);
+        if self
+            .keys
+            .r2s
+            .open(
+                &header.encode(),
+                &mut self.probe_scratch,
+                DOMAIN_ECHO,
+                epoch,
+            )
+            .is_err()
+            || self.probe_scratch.len() != 16
+        {
+            return;
+        }
+        let sent = u64::from_be_bytes(self.probe_scratch[..8].try_into().unwrap());
+        let server = u64::from_be_bytes(self.probe_scratch[8..].try_into().unwrap());
+        if sent != expected_t1 {
+            return;
+        }
+        let now = monotonic_us();
+        if now.saturating_sub(sent) > MAX_RTT_US {
+            return;
+        }
+        self.measure_clock(sent, server, now);
     }
 
     fn handle_pong(&mut self, pong: &Pong) {
+        let expected_t1 = self.last_ping_t1.load(Ordering::Relaxed);
+        let phone_processing = pong.t3.wrapping_sub(pong.t2);
+        if expected_t1 == 0 || pong.t1 != expected_t1 || phone_processing > MAX_RTT_US {
+            return;
+        }
         let now = monotonic_us();
-        let rtt = now
-            .saturating_sub(pong.t1)
-            .saturating_sub(pong.t3.saturating_sub(pong.t2));
-        self.measure_clock(pong.t1, pong.t2, pong.t1 + rtt);
+        let rtt = now.saturating_sub(pong.t1).saturating_sub(phone_processing);
+        if rtt > MAX_RTT_US {
+            return;
+        }
+        // Recover desktop arrival time excluding phone-side echo processing, so
+        // the midpoint used by `measure_clock` is t1 + rtt/2 on the desktop clock.
+        self.measure_clock(pong.t1, pong.t2, pong.t1.saturating_add(rtt));
     }
 
+    /// NTP-style midpoint offset between the sender (phone) and receiver
+    /// (desktop) monotonic clocks: `offset_us = phone_clock - desktop_clock`
+    /// at `sent + rtt/2`. With `sent = t1`, `server = t2`, `received = t3`:
+    /// `offset_us = t2 - (t1 + (t3 - t1)/2)`.
     fn measure_clock(&mut self, sent: u64, server: u64, received: u64) {
         let rtt = received.saturating_sub(sent);
-        self.stats.lock().unwrap().rtt_us = rtt as u32;
+        self.stats.lock().unwrap().rtt_us = rtt.min(u32::MAX as u64) as u32;
+        self.update_assemble_timeout();
         self.clock_samples = self.clock_samples.wrapping_add(1);
         if self.clock_samples.is_multiple_of(64) {
             self.best_rtt_us = None;
         }
         if self.best_rtt_us.is_none_or(|best| rtt < best) {
             self.best_rtt_us = Some(rtt);
-            self.clock_offset_us = Some(server as i64 - (sent as i64 + rtt as i64 / 2));
+            // Wrapping i64 arithmetic handles negative offsets and u64 wrap.
+            let offset = (server as i64)
+                .wrapping_sub(sent as i64)
+                .wrapping_sub((rtt / 2) as i64);
+            self.clock_offset_us = Some(offset);
+        }
+        self.update_latency();
+    }
+
+    fn poll_capture(&mut self) {
+        let sample = self.capture_sample.lock().unwrap().take();
+        if let Some((capture, arrived_us)) = sample {
+            self.capture_arrived(capture, arrived_us);
+        }
+    }
+
+    /// A sender's `capture_us` arrives on the 1 Hz `SenderStats` tick and is
+    /// the timestamp of the most recent frame before that tick. Record the
+    /// receiver monotonic time of arrival and compute the one-way latency
+    /// against that arrival time, not against a later clock reading.
+    fn capture_arrived(&mut self, capture: u64, arrived_us: u64) {
+        if capture == 0 {
+            return;
+        }
+        self.last_capture_us = Some(capture);
+        self.last_capture_arrived_us = Some(arrived_us);
+        self.update_latency();
+        tracing::debug!(
+            capture,
+            arrived_us,
+            clock_offset_us = ?self.clock_offset_us,
+            best_rtt_us = ?self.best_rtt_us,
+            latency_us = self.latency_us,
+            "capture sample arrived"
+        );
+    }
+
+    fn update_latency(&mut self) {
+        // `offset_us = phone_clock - desktop_clock`, so a frame captured at
+        // phone time `capture` corresponds to desktop time `capture - offset`,
+        // giving `latency = arrived_us - (capture - offset)`
+        // `= arrived_us + offset - capture`. Using `arrived_us` (the receiver
+        // monotonic clock when `SenderStats` was decoded) makes this result
+        // independent of when `publish` or `measure_clock` next runs; using a
+        // fresh `monotonic_us()` against the 1 Hz `capture_us` ramped latency
+        // up to ~850-950 ms between stats ticks.
+        // Wait for clock calibration and reject stale or wrapped samples.
+        let mut sample = None;
+        let mono = monotonic_us();
+        if let (Some(capture), Some(offset), Some(arrived_us)) = (
+            self.last_capture_us,
+            self.clock_offset_us,
+            self.last_capture_arrived_us,
+        ) && capture != 0
+            && (0..=1_500_000_i64).contains(&(mono.wrapping_sub(arrived_us) as i64))
+        {
+            let latency = (arrived_us as i64)
+                .wrapping_add(offset)
+                .wrapping_sub(capture as i64);
+            if (0..=MAX_LATENCY_US).contains(&latency) {
+                sample = Some(latency as u32);
+            }
+        }
+        self.latency_us = sample.unwrap_or_else(|| {
+            self.best_rtt_us
+                .unwrap_or(0)
+                .div_ceil(2)
+                .min(u32::MAX as u64) as u32
+        });
+        self.stats.lock().unwrap().latency_us = self.latency_us;
+    }
+
+    /// Discard clock/capture samples from the previous stream session.
+    fn reset_clock(&mut self) {
+        self.clock_offset_us = None;
+        self.best_rtt_us = None;
+        self.last_capture_us = None;
+        self.last_capture_arrived_us = None;
+        self.clock_samples = 0;
+        self.latency_us = 0;
+    }
+
+    /// USB bulk timeout adapts to `max(8 * RTT, 1.5 * slowest recent frame
+    /// assembly)`, clamped to `[150 ms, 400 ms]`. UDP is never adjusted.
+    fn update_assemble_timeout(&mut self) {
+        if !self.adaptive_timeout {
+            return;
+        }
+        let rtt_budget = self.best_rtt_us.unwrap_or(0).saturating_mul(8);
+        let span_budget = (self.smoothed_assembly_us * 1.5) as u64;
+        let timeout = Duration::from_micros(rtt_budget.max(span_budget))
+            .clamp(ASSEMBLE_TIMEOUT_USB_MIN, ASSEMBLE_TIMEOUT_USB_MAX);
+        if timeout != self.assemble_timeout {
+            self.assemble_timeout = timeout;
+            self.depacketizer.lock().unwrap().set_timeout(timeout);
         }
     }
 
@@ -593,6 +908,7 @@ impl Pipeline {
         if self.depacketizer.lock().unwrap().poll(now) {
             self.request_keyframe();
         }
+        self.poll_capture();
         self.publish(now);
     }
 
@@ -613,10 +929,10 @@ impl Pipeline {
         stats.frames_delivered = rx.frames_delivered;
         stats.frames_dropped = rx.frames_dropped;
         stats.jitter_us = self.jitter_us.max(0.0) as u32;
-        stats.latency_us = self.latency_us;
         stats.bitrate_kbps = (self.bytes_in_window as f64 * 8.0 / 1000.0 / elapsed) as u32;
         stats.fps = (self.frames_in_window as f64 / elapsed) as u32;
         drop(stats);
+        self.update_latency();
         self.bytes_in_window = 0;
         self.frames_in_window = 0;
         self.window_start = now;
@@ -641,44 +957,139 @@ async fn run_writer(
             }
         }
     }
+    // G01: clean close via Goodbye, bounded to 200 ms, without the commands channel.
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+        let _ = control::write_message(&mut writer, &Message::Goodbye).await;
+        let _ = writer.shutdown().await;
+    })
+    .await;
     let _ = closed_tx.send(true);
 }
 
 async fn run_udp(
     socket: Arc<UdpSocket>,
-    key: Arc<MediaKey>,
-    mut pipeline: Pipeline,
+    pipeline: Arc<Mutex<Pipeline>>,
     expected_source: IpAddr,
     mut closed: watch::Receiver<bool>,
 ) {
-    let mut buf = vec![0u8; 2048];
-    let mut ticker = tokio::time::interval(Duration::from_millis(10));
+    let mut buf = vec![0u8; MAX_WIRE_PACKET];
+    let mut ticker = tokio::time::interval(POLL_INTERVAL);
     loop {
         tokio::select! {
             _ = closed.changed() => break,
             received = socket.recv_from(&mut buf) => {
                 let Ok((len, source)) = received else { continue };
                 if source.ip() == expected_source {
-                    pipeline.handle_datagram(&buf[..len], &key, Instant::now());
+                    pipeline
+                        .lock()
+                        .unwrap()
+                        .handle_datagram(&mut buf[..len], Instant::now());
                 }
             }
-            _ = ticker.tick() => pipeline.poll(Instant::now()),
+            _ = ticker.tick() => pipeline.lock().unwrap().poll(Instant::now()),
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn run_usb_bulk(
+    media_addr: SocketAddr,
+    timeout: Duration,
+    assemble_timeout: Duration,
+    pipeline: Arc<Mutex<Pipeline>>,
+    events: mpsc::UnboundedSender<ReceiverEvent>,
+    closed_tx: watch::Sender<bool>,
+    mut closed: watch::Receiver<bool>,
+) {
+    let mut stream = match tokio::time::timeout(timeout, TcpStream::connect(media_addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(err)) => {
+            tracing::debug!(%err, "cannot connect to the usb bulk media port");
+            let _ = events.send(ReceiverEvent::Disconnected(
+                "the usb bulk media ended".into(),
+            ));
+            let _ = closed_tx.send(true);
+            return;
+        }
+        Err(_) => {
+            let _ = events.send(ReceiverEvent::Disconnected(
+                "the usb bulk media timed out".into(),
+            ));
+            let _ = closed_tx.send(true);
+            return;
+        }
+    };
+    let _ = stream.set_nodelay(true);
+    // Both the 10 ms poll task and this bulk read loop share `pipeline` and
+    // therefore the same `Depacketizer` and `assemble_timeout`.
+    tracing::debug!(?assemble_timeout, "usb bulk media connected");
+    // G24: separate 10 ms poll task so `read_exact` is never cancelled mid-frame.
+    {
+        let poll_pipeline = pipeline.clone();
+        let mut poll_closed = closed.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = poll_closed.changed() => break,
+                    _ = ticker.tick() => poll_pipeline.lock().unwrap().poll(Instant::now()),
+                }
+            }
+        });
+    }
+    let mut len_buf = [0u8; 2];
+    let mut buf = vec![0u8; MAX_WIRE_PACKET].into_boxed_slice();
+    loop {
+        tokio::select! {
+            _ = closed.changed() => break,
+            result = async {
+                stream.read_exact(&mut len_buf).await?;
+                let len = u16::from_be_bytes(len_buf) as usize;
+                if len == 0 || len > buf.len() {
+                    return Err(std::io::Error::new(ErrorKind::InvalidData, "invalid usb media length"));
+                }
+                stream.read_exact(&mut buf[..len]).await?;
+                Ok::<usize, std::io::Error>(len)
+            } => {
+                match result {
+                    Ok(len) => pipeline
+                        .lock()
+                        .unwrap()
+                        .handle_datagram(&mut buf[..len], Instant::now()),
+                    Err(err) => {
+                        tracing::debug!(%err, "usb bulk media ended");
+                        let _ = events.send(ReceiverEvent::Disconnected(
+                            "the usb bulk media ended".into(),
+                        ));
+                        let _ = closed_tx.send(true);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let _ = closed_tx.send(true);
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_feedback(
     commands: mpsc::UnboundedSender<Message>,
     stats: Arc<Mutex<ReceiverStats>>,
     udp: Option<Arc<UdpSocket>>,
     destination: Option<SocketAddr>,
     session_id: u32,
+    keys: Arc<Keys>,
+    last_probe_t1: Arc<AtomicU64>,
+    last_ping_t1: Arc<AtomicU64>,
     mut closed: watch::Receiver<bool>,
 ) {
-    let mut ticker = tokio::time::interval(FEEDBACK_INTERVAL);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + FEEDBACK_INTERVAL,
+        FEEDBACK_INTERVAL,
+    );
     let mut ticks = 0u32;
+    let mut probe_n = 0u32;
     let mut baseline = (0u64, 0u64);
-    let mut probe_seq = 0u32;
     loop {
         tokio::select! {
             _ = closed.changed() => break,
@@ -702,24 +1113,36 @@ async fn run_feedback(
                 }
                 match (&udp, destination) {
                     (Some(socket), Some(destination)) => {
-                        probe_seq = probe_seq.wrapping_add(1);
+                        probe_n = (probe_n + 1) & 0x7FFF_FFFF;
                         let header = Header {
                             kind: Kind::Probe,
                             session_id,
-                            seq: probe_seq,
+                            seq: PROBE_SEQ_BIT | probe_n,
                             frame_id: 0,
-                            timestamp_us: 0,
+                            ts16: 0,
                             flags: 0,
                             frag_index: 0,
-                            frag_count: 1,
                         };
-                        let mut datagram = Vec::with_capacity(HEADER_LEN + 8);
-                        datagram.extend_from_slice(&header.encode());
-                        datagram.extend_from_slice(&monotonic_us().to_be_bytes());
-                        let _ = socket.send_to(&datagram, destination).await;
+                        let raw = header.encode();
+                        let epoch = keys.epoch.load(Ordering::Relaxed);
+                        let t1 = monotonic_us();
+                        let mut payload = t1.to_be_bytes().to_vec();
+                        if keys
+                            .r2s
+                            .seal(&raw, &mut payload, DOMAIN_PROBE, epoch)
+                            .is_ok()
+                        {
+                            last_probe_t1.store(t1, Ordering::Relaxed);
+                            let mut datagram = Vec::with_capacity(HEADER_LEN + payload.len());
+                            datagram.extend_from_slice(&raw);
+                            datagram.extend_from_slice(&payload);
+                            let _ = socket.send_to(&datagram, destination).await;
+                        }
                     }
                     _ => {
-                        let _ = commands.send(Message::Ping(Ping { t1: monotonic_us() }));
+                        let t1 = monotonic_us();
+                        last_ping_t1.store(t1, Ordering::Relaxed);
+                        let _ = commands.send(Message::Ping(Ping { t1 }));
                     }
                 }
             }
@@ -727,14 +1150,34 @@ async fn run_feedback(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_control(
     mut reader: ReadHalf<TlsStream<TcpStream>>,
     mut records: RecordReader,
-    mut pipeline: Option<Pipeline>,
+    pipeline: Option<Arc<Mutex<Pipeline>>>,
     events: mpsc::UnboundedSender<ReceiverEvent>,
+    capture_sample: Arc<Mutex<Option<(u64, u64)>>>,
+    last_probe_t1: Arc<AtomicU64>,
+    last_ping_t1: Arc<AtomicU64>,
+    keys: Arc<Keys>,
     closed_tx: watch::Sender<bool>,
     mut closed: watch::Receiver<bool>,
 ) {
+    // G24: 10 ms depacketizer poll branch for USB/legacy-TCP media. Runs in its
+    // own task so control record reads are never cancelled mid-record.
+    if let Some(pipeline) = &pipeline {
+        let poll_pipeline = pipeline.clone();
+        let mut poll_closed = closed.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(POLL_INTERVAL);
+            loop {
+                tokio::select! {
+                    _ = poll_closed.changed() => break,
+                    _ = ticker.tick() => poll_pipeline.lock().unwrap().poll(Instant::now()),
+                }
+            }
+        });
+    }
     let reason = loop {
         tokio::select! {
             _ = closed.changed() => return,
@@ -747,15 +1190,29 @@ async fn run_control(
                 match record_type {
                     RECORD_CONTROL => match control::decode(body) {
                         Ok(Message::Pong(pong)) => {
-                            if let Some(pipeline) = &mut pipeline {
-                                pipeline.handle_pong(&pong);
+                            if let Some(pipeline) = &pipeline {
+                                pipeline.lock().unwrap().handle_pong(&pong);
                             }
                         }
                         Ok(Message::CameraState(state)) => {
                             let _ = events.send(ReceiverEvent::CameraState(state));
                         }
                         Ok(Message::Stats(stats)) => {
+                            if let Some(capture) = stats.capture_us {
+                                *capture_sample.lock().unwrap() = Some((capture, monotonic_us()));
+                            }
                             let _ = events.send(ReceiverEvent::SenderStats(stats));
+                        }
+                        Ok(Message::StreamReady(ready)) => {
+                            keys.epoch.fetch_add(1, Ordering::Relaxed);
+                            *capture_sample.lock().unwrap() = None;
+                            last_probe_t1.store(0, Ordering::Relaxed);
+                            last_ping_t1.store(0, Ordering::Relaxed);
+                            if let Some(pipeline) = &pipeline {
+                                let mut pipeline = pipeline.lock().unwrap();
+                                pipeline.session_id = ready.session_id;
+                                pipeline.reset_clock();
+                            }
                         }
                         Ok(Message::StreamStopped(stopped)) => {
                             let _ = events.send(ReceiverEvent::StreamStopped(stopped.reason));
@@ -767,8 +1224,8 @@ async fn run_control(
                         Err(err) => tracing::debug!(%err, "ignoring an undecodable control message"),
                     },
                     RECORD_MEDIA => {
-                        if let Some(pipeline) = &mut pipeline {
-                            pipeline.handle_record(body, Instant::now());
+                        if let Some(pipeline) = &pipeline {
+                            pipeline.lock().unwrap().handle_record(body, Instant::now());
                         }
                     }
                     other => tracing::debug!(other, "ignoring an unknown record type"),

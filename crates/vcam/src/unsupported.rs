@@ -1,7 +1,11 @@
-use crate::{Device, Error, Format, Result, VirtualCamera};
+use crate::{Device, Error, Format, PixelFormat, Result, VirtualCamera};
 
 pub fn devices() -> Result<Vec<Device>> {
     Ok(Vec::new())
+}
+
+pub fn formats(_id: &str) -> &'static [PixelFormat] {
+    &[]
 }
 
 pub fn open(_id: &str, _format: Format) -> Result<Box<dyn VirtualCamera>> {

@@ -8,13 +8,34 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use clap::Parser;
 use ffmpeg::codec::Flags;
-use ffmpeg::format::Pixel;
+use ffmpeg::util::format::Pixel;
 use ffmpeg::{Dictionary, Rational, frame, picture};
+use shuttercast_core::MEDIA_PORT_USB;
 use shuttercast_core::sender::{
     ApprovalPolicy, MemoryClientApproval, Sender, SenderConfig, SenderEvent,
 };
-use shuttercast_core::session::{CameraInfo, Facing, VideoCapability, VideoCodec, VideoConfig};
+use shuttercast_core::session::{
+    CameraInfo, Facing, Transport, VideoCapability, VideoCodec, VideoConfig,
+};
 use shuttercast_core::tls::Identity;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum TransportMode {
+    Udp,
+    Usb,
+}
+
+impl TransportMode {
+    /// Expected `StartStream.transport` from the receiver. On `Usb`, the v2
+    /// `Sender` binds `MEDIA_PORT_USB` and accepts one `u16_be`-prefixed sealed
+    /// bulk connection matching `ConnectOptions.media_addr`.
+    fn core_transport(self) -> Transport {
+        match self {
+            Self::Udp => Transport::Udp,
+            Self::Usb => Transport::Usb,
+        }
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -24,6 +45,9 @@ use shuttercast_core::tls::Identity;
 struct Options {
     #[arg(long, default_value = "127.0.0.1:4747")]
     bind: String,
+    /// Media transport requested by the receiver: UDP on LAN or sealed USB bulk on :4748
+    #[arg(long, value_enum, default_value_t = TransportMode::Udp)]
+    transport: TransportMode,
     #[arg(long, default_value_t = 640)]
     width: u32,
     #[arg(long, default_value_t = 360)]
@@ -182,6 +206,7 @@ async fn main() -> Result<()> {
             label: "Synthetic camera".into(),
             facing: Facing::Back,
             rotation: 0,
+            targets: Vec::new(),
         }],
         video: vec![VideoCapability {
             codec: VideoCodec::H264,
@@ -196,6 +221,17 @@ async fn main() -> Result<()> {
     let mut sender = Sender::start(config).await?;
     let mut events = sender.take_events().expect("the sender has an event queue");
     tracing::info!(address = %sender.local_addr(), code = %sender.pairing_code(), "synthetic phone is listening");
+    match options.transport.core_transport() {
+        Transport::Udp => {
+            tracing::info!("expecting StartStream(transport=udp): sealed 13-byte packets over UDP")
+        }
+        Transport::Usb => tracing::info!(
+            media_addr = %format!("127.0.0.1:{MEDIA_PORT_USB}"),
+            "expecting StartStream(transport=usb): core sender will bind the MEDIA_PORT_USB u16_be bulk listener"
+        ),
+        #[allow(deprecated)]
+        Transport::Tcp => unreachable!("TransportMode has no Tcp variant"),
+    }
 
     let mut stream: Option<Stream> = None;
     let mut ticker =
@@ -210,7 +246,27 @@ async fn main() -> Result<()> {
                     match Stream::new(&video, options.dump_yuv.clone()) {
                         Ok(new) => {
                             sender.set_codec_config(new.config());
-                            tracing::info!(?video, "stream started");
+                            let media_port = sender.media_port();
+                            match options.transport {
+                                TransportMode::Udp => {
+                                    tracing::info!(?video, media_port, "stream started (udp)");
+                                }
+                                TransportMode::Usb => {
+                                    if media_port != MEDIA_PORT_USB {
+                                        tracing::warn!(
+                                            media_port,
+                                            expected = MEDIA_PORT_USB,
+                                            "receiver did not request the MEDIA_PORT_USB bulk listener"
+                                        );
+                                    }
+                                    tracing::info!(
+                                        ?video,
+                                        media_port,
+                                        media_addr = %format!("127.0.0.1:{media_port}"),
+                                        "stream started (usb u16_be bulk)"
+                                    );
+                                }
+                            }
                             stream = Some(new);
                         }
                         Err(err) => tracing::error!(%err, "cannot start the encoder"),

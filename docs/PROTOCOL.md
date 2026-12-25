@@ -1,17 +1,26 @@
-# Shuttercast protocol, version 1
+# Shuttercast protocol, version 2
 
-This document specifies the wire protocol between the **sender** (the Android
-app, acting as the server) and the **receiver** (the desktop app, acting as the
-client). Version 1 is implemented by `shuttercast-core`.
+This document specifies the version 2 wire protocol between the **sender** (the
+Android app or `shuttercast-synth`, acting as the TLS server) and the **receiver**
+(the desktop app, acting as the TLS client). Version 2 is a breaking change from
+version 1: the media header, key derivation, nonce layout, probe authentication
+and USB media transport all change. The frozen wire constants are recorded in
+`docs/V2_PLAN.md`.
 
 | Concern | Choice |
 | --- | --- |
-| Discovery | mDNS / DNS-SD, service `_shuttercast._udp.local.` |
-| Control | TCP with TLS 1.3 (TLS 1.2 permitted), default port 4747 |
-| Media, Wi-Fi | UDP, one datagram per packet |
-| Media, USB | TCP, multiplexed on the control connection |
-| Control encoding | CBOR, length-prefixed records |
-| Media encryption | AES-128-GCM with keys exported from the TLS session |
+| Discovery | mDNS / DNS-SD, service `_shuttercast._udp.local.`, TXT `v="2"` |
+| Control | TCP with TLS 1.3 (TLS 1.2 permitted), port 4747 |
+| Media, Wi-Fi (LAN) | UDP, one AEAD-sealed packet per datagram |
+| Media, USB | USB bulk service on port 4748 over a second cached `adb forward`, `u16_be` length-prefixed AEAD-sealed packets |
+| Control encoding | CBOR, `u32_be` length-prefixed TLS records |
+| Media encryption | AES-128-GCM, dual keys exported from TLS (`EXPORTER-shuttercast-v2`), AAD = exact 13-byte header |
+| Version negotiation | `hello.protocol` / `pair_request.protocol` = `2`; **no v1 downgrade** |
+
+`PROTOCOL_VERSION` / `packet::VERSION` is `2`, `HEADER_LEN` is `13`, and the
+maximum wire packet is **1229 bytes** (`13 + 1200 + 16`). `MAX_UDP_PAYLOAD` and
+`MAX_USB_PAYLOAD` are both **1200 bytes**; the receiver uses a 2048-byte pinned
+RX slot for either transport. `StreamReady.encrypted` is always `true`.
 
 ## 1. Discovery
 
@@ -20,15 +29,18 @@ control port. TXT properties:
 
 | Key | Meaning |
 | --- | --- |
-| `v` | Protocol version, `1` |
+| `v` | Protocol version, `"2"` |
 | `id` | Device id, lowercase hex; the phone uses the SHA-256 fingerprint of its certificate |
 | `name` | Human readable device name |
 | `code` | Six digit pairing code (section 2) |
 | `caps` | Comma separated video codecs, e.g. `h264,hevc,av1` |
 
-The receiver browses for the service type. It may also connect directly to an
-address, which is how USB works: the receiver asks `adb` to forward a local
-port to port 4747 on the phone and connects to `127.0.0.1`.
+The receiver browses for the service type and ignores advertisements whose `v`
+is not `"2"`. It may also connect directly to an address (`--connect`), which is
+how USB works: the receiver asks `adb` to forward a local port to port 4747 on
+the phone for TLS control, and caches a second `adb forward` to port 4748 for
+sealed media. Both forwards reuse one local port per device serial and are
+removed on teardown.
 
 ## 2. Security and pairing
 
@@ -36,32 +48,30 @@ The sender owns a persistent self-signed ECDSA P-256 certificate. Its
 **fingerprint** is the SHA-256 digest of the DER encoding.
 
 ```
-pairing_code = zero_pad(u32_be(SHA-256(fingerprint)[0..4]) mod 1000000, 6)
+pairing_code = zero_pad(u32_be(SHA-256(cert DER)[0..4]) mod 1000000, 6)
 ```
 
-The sender shows this code in its UI and publishes it over mDNS.
-
-The receiver trusts on first use. On every connection it computes the
-fingerprint of the certificate presented by the sender. If the device id is
-already pinned, the fingerprints must match. Otherwise the receiver shows the
-code it derived and the user confirms that it equals the code on the phone; the
-fingerprint is then pinned for that device id.
-
-The receiver identifies itself with a persistent random `client_id` (32 hex
-characters). The sender keeps a list of approved client ids. An unknown client
-is approved by the user on the phone, or automatically when the sender is
-configured to trust its network.
+The sender shows this code in its UI and publishes it over mDNS. The receiver
+trusts on first use (TOFU): on every connection it computes the fingerprint of
+the certificate presented by the sender. If the device id is already pinned,
+the fingerprints must match. Otherwise the receiver displays the code it derived
+and the user confirms that it equals the code on the phone; the fingerprint is
+then pinned for that device id. **Desktop confirmation of the six digit code is
+the sole pairing gate.** The sender runs with `ApprovalPolicy::Auto` and does
+not present a separate phone-side approval prompt; `client_id` (a persistent
+random 32-character hex identifier) remains in `pair_request` and is used for
+paired-device bookkeeping on both sides, not as an independent trust decision.
 
 Media keys are derived from the TLS session with the RFC 5705 exporter:
 
 ```
-exporter = TLS.export_keying_material("EXPORTER-shuttercast-v1", no context, 32)
-key_s2r  = exporter[0..16]
-key_r2s  = exporter[16..32]
+exporter = TLS.export_keying_material("EXPORTER-shuttercast-v2", no context, 32)
+key_s2r  = exporter[0..16]    // media, sender -> receiver
+key_r2s  = exporter[16..32]   // probe and echo; both peers retain both keys
 ```
 
-UDP media is always encrypted. TCP media is already protected by TLS and is
-sent in the clear inside the record layer.
+All media packets, probes and echoes are AEAD-sealed with AES-128-GCM. There is
+no cleartext media mode and no cleartext probe fallback (section 4).
 
 ## 3. Control channel
 
@@ -69,30 +79,43 @@ Every record on the TLS connection is
 
 ```
 u32_be  length      (bytes that follow, including the type byte, at most 2 MiB)
-u8      type        0x01 control message, 0x02 media packet
-bytes   body        CBOR message, or a media packet (section 4)
+u8      type        0x01 control message
+bytes   body        CBOR message
 ```
 
-Record type `0x02` appears only when media uses TCP. UDP media travels on a
-separate socket and never on the control connection. `media_port` is the
-receiver's UDP port in `start_stream` and the sender's UDP port in
-`stream_ready`; video, audio and probes share that one socket and are told
-apart by the packet `kind`.
+Record type `0x01` carries control messages. Record type `0x02` (v1 TCP media
+inside TLS) is **not used** in v2: USB media is sealed with the media key and
+framed on the separate bulk forward (section 4.4). `media_port` in
+`start_stream` is the receiver's UDP media port for `udp`; in `stream_ready` it
+is the sender's UDP media port for `udp`, or `4748` (the forwarded bulk service
+port) for `usb`.
 
 Messages are a CBOR map with a single key naming the message (serde externally
 tagged enum, snake case). Unknown fields inside a message are ignored.
+
+`cameras[].targets[]` is the **device-feasible video target list** enumerated by
+the phone from Camera2 (`StreamConfigurationMap`, AE FPS ranges, high-speed
+sizes/fixed HFR rates) filtered by the hardware H.264 encoder:
+`{ width, height, fps, sensor_fps, max_bitrate_kbps }`. Normal targets have
+`sensor_fps == fps` (15/24/30 on this device); fixed HFR targets expose the
+sensor rate (e.g. `120`/`240`), and a divisible HFR sensor rate also offers a
+lower display/playout `fps` (e.g. `sensor_fps: 120, fps: 60`). The desktop only
+populates its UI from this list — it has no hardcoded resolution or frame-rate
+table. `start_stream.video` carries `codec, width, height, fps, bitrate_kbps,
+gop_seconds, low_latency, quality` where `quality` is one of `ultrafast`,
+`superfast`, `fast`, `medium`, `slow`, `graphic` (default `fast`).
 
 ### Sender to receiver
 
 | Message | Fields |
 | --- | --- |
-| `hello` | `protocol`, `device_id`, `device_name`, `model`, `os`, `app`, `cameras[]`, `video[]`, `audio[]` |
+| `hello` | `protocol`, `device_id`, `device_name`, `model`, `os`, `app`, `cameras[]` (each with `id`, `label`, `facing`, `rotation`, `targets[]`), `video[]`, `audio[]` |
 | `pair_result` | `approved`, `reason` |
-| `stream_ready` | `session_id`, `media_port`, `encrypted` |
+| `stream_ready` | `session_id` (14-bit), `media_port`, `encrypted` (always `true`) |
 | `stream_stopped` | `reason` |
 | `pong` | `t1`, `t2`, `t3` (microseconds) |
 | `camera_state` | `camera_id`, `rotation`, `mirror`, `torch`, `zoom` |
-| `stats` | `fps`, `bitrate_kbps`, `dropped_frames` |
+| `stats` | `fps`, `bitrate_kbps`, `dropped_frames`, optional `capture_us` |
 | `error` | `code`, `message` |
 | `goodbye` | none |
 
@@ -114,100 +137,185 @@ tagged enum, snake case). Unknown fields inside a message are ignored.
 | `goodbye` | none |
 
 `video` is `{ codec, width, height, fps, bitrate_kbps, gop_seconds, low_latency }`
-with `codec` one of `h264`, `hevc`, `vp9`, `av1`. `audio` is
-`{ codec, sample_rate, channels, bitrate_kbps }` with `codec` `opus`, or
-absent for video only. `transport` is `udp` or `tcp`.
+with `codec` one of `h264`, `hevc`, `vp9`, `av1`. `transport` is `udp` or `usb`.
+`audio` is `{ codec, sample_rate, channels, bitrate_kbps }` with `codec` `opus`,
+or absent for video only; **`audio` must be absent in v2**. Both `Kind::Audio`
+and `AudioCodec` are reserved in the v2 vocabulary; a v2 receiver rejects a
+`start_stream` with audio (and drops/rejects any `Kind::Audio` packet) with an
+`error`. Opus audio and a desktop virtual microphone are deferred to 0.2.
 
 ### Handshake
 
-1. The receiver opens the TLS connection and reads `hello`.
-2. The receiver checks the protocol version, then the certificate fingerprint
-   (section 2).
-3. The receiver sends `pair_request` and reads `pair_result`.
-4. The receiver sends `start_stream` and reads `stream_ready` or `error`.
-5. Media flows. Either side may send the control messages above at any time.
-6. Either side sends `goodbye` or closes the connection.
+1. The receiver opens the TLS connection on port 4747 and reads `hello`.
+2. The receiver checks `hello.protocol == 2`, then the certificate fingerprint
+   (section 2). On mismatch it sends `error` (`unsupported_version`) and closes.
+3. The receiver sends `pair_request` (with `protocol = 2`) and reads
+   `pair_result`.
+4. For `usb`, the receiver establishes/caches the second `adb forward` to port
+   4748. The receiver sends `start_stream` with `transport` `udp` or `usb` and
+   reads `stream_ready` or `error`.
+5. Media flows on UDP (`:4747` sender media socket) or on the sealed USB bulk
+   forward (`:4748`). Either side may send control messages at any time.
+6. Either side sends `goodbye` before closing. All exit paths end the session
+   and release the media channel and USB forward state.
 
 ## 4. Media packets
 
-Every media packet starts with a 24 byte big-endian header:
+Every media packet starts with a **13-byte big-endian header**:
+
+| Offset | Size | Field | Meaning |
+| --- | --- | --- | --- |
+| `0` | 1 | magic / version | `0x52`: magic nibble `5` (high), version nibble `2` (low) |
+| `1..3` | 2 | `kind(2) << 14 \| session_id(14)` | `kind`: 1 video, 2 audio (reserved/rejected), 3 probe; `session_id`: 14-bit value `0..=0x3FFF` chosen by the sender in `stream_ready`. Packets with another session id are discarded. |
+| `3..7` | 4 | `seq: u32` | Media domain `[0, 0x7FFF_FFFF)`, monotonically increasing; probe and echo packets use `0x8000_0000 | n` where `n` is a 31-bit probe counter. |
+| `7..9` | 2 | `frame_id: u16` | Serial 15-bit frame counter, wrapping modulo `2^15`; identifies fragments of one frame. |
+| `9` | 1 | `frag_index: u8` | 0-based fragment index within the frame; there is **no `frag_count`**; at most 256 fragments per frame. |
+| `10..12` | 2 | `ts16: u16` | 90 kHz capture timestamp (low 16 bits). Used only for RFC 3550 inter-arrival jitter and wrap-extended presentation timestamps, **not** for one-way latency. |
+| `12` | 1 | `flags: u8` | Bit flags below. |
+
+Flags (same bit positions as v1, with `FLAG_END` renamed `FLAG_MARKER`):
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| `1 << 0` | `FLAG_KEY` | Keyframe |
+| `1 << 1` | `FLAG_MARKER` | Last fragment of the frame (replaces v1 `FLAG_END`) |
+| `1 << 2` | `FLAG_CONFIG` | Codec configuration (SPS/PPS) precedes frame data in this fragment |
+| `bits 3..4` | rotation | Quarter turns (0..3) |
+| `1 << 5` | `FLAG_MIRROR` | Horizontal mirror |
+| `1 << 6` | `FLAG_DISCONT` | Decoder discontinuity: receiver calls `Decoder::reset()` (`avcodec_flush_buffers`, non-terminal) before pushing this frame |
+| `1 << 7` | `FLAG_ECHO` | Probe reply |
+
+Frames are split into fragments of at most **1200 plaintext payload bytes** on
+both UDP and USB. All fragments of a keyframe carry `FLAG_KEY`, and
+`FLAG_CONFIG` is set on all keyframe fragments with the codec configuration
+bytes placed in fragment 0, so any keyframe is self contained.
+`FLAG_DISCONT` is produced by the sender by OR-ing a pending discontinuity into
+the next keyframe; the pending flag is set on `KeyframeRequested` and on media
+send failure.
+
+### 4.1 AEAD
+
+The sealed payload is `AES-128-GCM(key, nonce, aad = exact 13-byte header,
+plaintext) || 16-byte tag`, so the maximum wire packet is
+`13 + 1200 + 16 = 1229` bytes.
 
 ```
- 0                   1                   2                   3
- 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|          magic 0x5343         |  version 1    |     kind      |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                          session_id                          |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                             seq                             |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                          frame_id                            |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                        timestamp_us                          |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|     flags     |  frag_index   |  frag_count  |   reserved    |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-|                          payload                             |
-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
+nonce (12 bytes) =
+    session_id (u16 BE, 14-bit id zero-extended)   // 2 bytes
+ || seq        (u32 BE, from header bytes 3..7)    // 4 bytes
+ || domain     (u8)                                // 0x01 media, 0x02 probe, 0x03 echo
+ || epoch      (u8)                                // session/key epoch, 0 for first session
+ || 0x00000000 (u32)                               // 4 bytes
 ```
 
-| Field | Meaning |
-| --- | --- |
-| `kind` | 1 video, 2 audio, 3 probe |
-| `session_id` | Chosen by the sender in `stream_ready`; packets from other sessions are discarded |
-| `seq` | Per session packet counter, used for loss measurement |
-| `frame_id` | Per stream frame counter |
-| `timestamp_us` | Capture time in microseconds, wrapping at 2^32 |
-| `frag_index`, `frag_count` | Fragment position within the frame, count from 1 to 255 |
-| `flags` | See below |
+- Media (`kind = 1`, `seq < 0x8000_0000`, `domain = 0x01`) is sealed with
+  `key_s2r`.
+- Probes (receiver -> sender, `kind = 3`, `seq >= 0x8000_0000`, `domain = 0x02`)
+  and echoes (sender -> receiver, `FLAG_ECHO`, `domain = 0x03`) are sealed with
+  `key_r2s`. **Echoes are never sealed with `key_s2r`**, which would collide
+  with media nonces. Both peers retain both keys.
+- The AAD is the exact 13-byte header (for USB framing, the `u16_be` length
+  prefix is **not** included in the AAD).
+- A session ends before media `seq` reaches `0x7FFF_FFFF`, on both UDP and USB,
+  so no nonce repeats within a session. Packets failing authentication are
+  dropped without changing session state.
 
-Flags: bit 0 `KEY` (keyframe), bit 1 `END` (last fragment), bit 2 `CONFIG`
-(codec configuration such as SPS/PPS precedes the frame data in this fragment),
-bits 3-4 rotation in quarter turns, bit 5 `MIRROR`, bit 6 `DISCONT`
-(decoder must be flushed before this frame), bit 7 `ECHO` (probe reply).
+### 4.2 Reassembly
 
-A frame is split into fragments of at most 1200 payload bytes over UDP and at
-most 60000 over TCP. All fragments of a keyframe carry `KEY`, and the first
-fragment of a keyframe carries the codec configuration with `CONFIG`, so any
-keyframe is self contained.
+The receiver buffers fragments by `frame_id` (15-bit serial wrap). A frame is
+emitted only when:
 
-When the session is encrypted the payload is
-`AES-128-GCM(key, nonce, aad = header, plaintext)` followed by the 16 byte tag,
-with `nonce = session_id || seq || 0x00000000`. `seq` never repeats within a
-session, so the nonce is unique.
+1. its fragments form a contiguous prefix `0..=end_index`, and
+2. the fragment at `end_index` has `FLAG_MARKER` set.
 
-### Reassembly
+A frame that stays incomplete for **30 ms** is dropped on UDP (the frozen LAN
+budget; the timeout is polled on both UDP and USB paths). On USB the reassembly
+budget is transport-adaptive as specified in section 4.4. After any loss, gap,
+missing marker or timeout the receiver sets `waiting_for_key` and discards
+non-key frames until the next keyframe, sending `keyframe_request` rate-limited
+to one request per 500 ms. Ordinary late fragments that still arrive inside the
+active timeout never expire or trigger `keyframe_request`; `FLAG_DISCONT` is
+only armed by genuine sender drops or an explicit recovery request, not by USB
+bulk pacing. The decoded frame queue holds at most 4 frames; when full the
+depacketizer resets and requests a keyframe so latency does not grow and the
+decoder never sees a broken reference chain.
 
-The receiver keeps fragments per `frame_id` and emits a frame once every
-fragment has arrived. A frame that stays incomplete for 30 ms is dropped. After
-any loss the receiver discards frames until the next keyframe and sends
-`keyframe_request`, rate limited to one request per 500 ms.
-
-### Probes
+### 4.3 Authenticated probes and timing
 
 With UDP media the receiver sends a probe packet to the sender's media address
-once per second. The probe payload is the receiver's monotonic clock in
-microseconds (8 bytes). The sender replies with a packet carrying `ECHO`, the
-same 8 bytes and its own clock (8 bytes), and from then on sends media to the
-address the probe came from. Probes keep NAT and firewall mappings alive and
-let both sides measure round trip time and clock offset.
+once per second: `kind = 3`, `seq = 0x8000_0000 | n`, payload = the receiver's
+8-byte monotonic clock in microseconds. The sender authenticates the packet
+(session id check plus `key_r2s` AEAD open, `domain = 0x02`) and replies with a
+packet carrying `FLAG_ECHO`, the same 8 bytes and its own 8-byte clock, sealed
+with `key_r2s` (`domain = 0x03`). Only after successful authentication may the
+sender switch its media destination to the probe's source address; a forged
+probe cannot redirect media or poison clock/RTT estimates.
+
+Probes keep NAT and firewall mappings alive and provide round trip time and
+clock offset. End-to-end latency is measured from the authenticated probe echo
+(or the optional `capture_us` field in `SenderStats`), not from `ts16`; `ts16`
+feeds RFC 3550 jitter and wrap-extended PTS.
+
+### 4.4 USB bulk transport
+
+In v2, `Transport::Usb` replaces v1's cleartext TCP-in-TLS media path. The
+receiver sets up two cached `adb forward`s for the device serial:
+
+| Forward | Phone service | Purpose |
+| --- | --- | --- |
+| first | `tcp:4747` | TLS control channel (CBOR records) |
+| second | `tcp:4748` | USB bulk media stream, AEAD-sealed v2 packets |
+
+Each sealed packet on the `:4748` byte stream is prefixed with:
+
+```
+u16_be  length     // bytes of the following sealed packet, at most 1229
+bytes   packet     // 13-byte header || ciphertext || 16-byte tag
+```
+
+`MAX_USB_PAYLOAD` is 1200 (uniform with UDP) and there is no `frag_count` and
+no TLS record wrapper on this stream. The receiver reads into a pinned 2048-byte
+RX slab and runs the same header validation, AEAD open and marker-based
+reassembly as UDP. USB has no zero-copy DMA ring: `adb forward` is a TCP byte
+stream over USB.
+
+Because a forced 720p IDR of 80–105 KB spans ~70–90 fragments and `adb forward`
+serialises bulk transfers, the UDP 30 ms reassembly budget expires USB keyframes
+before their marker arrives. For `Transport::Usb`, the receiver starts with a
+**200 ms** budget and adapts it as
+`clamp(max(8 * smoothed_rtt, 1.5 * slowest recent frame assembly), 150 ms, 400 ms)`,
+shared by the 10 ms poll task and the bulk read loop. `Transport::Udp` always
+uses the fixed **30 ms** budget. The sender gathers up to **96** sealed,
+length-prefixed USB packets into a single `write_vectored` call so one frame
+becomes one or two bulk writes instead of one syscall per fragment.
 
 ## 5. Feedback and rate control
 
-Every 500 ms the receiver sends `feedback` with the round trip time, the
-packet loss of the last interval in permille, the inter-arrival jitter and the
-time its decoder spent on the last frame.
+Every 500 ms the receiver sends `feedback` with the round trip time, the packet
+loss of the last interval in permille, the inter-arrival jitter (`ts16`, RFC
+3550) and the time its decoder spent on the last frame.
 
-The sender adjusts its encoder bitrate between a floor and the bitrate
-requested in `start_stream`: it multiplies the target by 0.85 when loss
-exceeds 2 %, and by 1.05 when loss is below 0.5 % and the measured receive rate
-is at least 90 % of the target. After a loss event the encoder is asked for a
-keyframe.
+The sender adjusts its encoder bitrate between a profile-dependent floor and
+the bitrate requested in `start_stream`: it multiplies the target by 0.85 when
+loss exceeds 20 permille (2 %) or sustained jitter/RTT congestion is present,
+and by 1.05 on any clean interval (`loss < 5 permille`). It intentionally does
+not require `received_kbps >= 90 %` of the target for growth: VBR encoders
+legitimately under-deliver on idle scenes, and requiring that blocked recovery.
+The `graphic` profile sets floor == ceiling (no down-adaptation). Loss triggers only the
+receiver's `keyframe_request` (rate-limited to 1/500 ms); the sender does not
+emit a duplicate keyframe request on feedback. `dropped_frames` counts media
+actually dropped by the sender on both UDP and USB.
 
-## 6. Versioning
+Either side sends `goodbye` on clean shutdown; media tasks end their session on
+all exit paths (including write failure, sequence ceiling and task panic).
 
-`hello.protocol` and `pair_request.protocol` carry the version. A peer that
-does not implement the same version answers with `error` and closes the
-connection. Future versions may add message fields and TXT keys; peers ignore
-what they do not know.
+## 6. Versioning and negotiation
+
+`hello.protocol` and `pair_request.protocol` carry `2`, and the mDNS TXT key
+`v` carries `"2"`. A peer whose `PROTOCOL_VERSION` differs answers with `error`
+(`unsupported_version`) and closes the connection. **Version 2 peers never
+downgrade to version 1**, even if a peer advertises `v=1`: v1 probes and echoes
+are unauthenticated, so a downgrade would re-enable forged-probe media
+redirection and clock poisoning. Audio negotiation is likewise strict: v2 does
+not accept `start_stream.audio`. Future compatible versions may add message
+fields and TXT keys; peers ignore fields they do not know.

@@ -16,6 +16,7 @@ anyhow.workspace = true
 arboard = "3"
 clap.workspace = true
 dirs.workspace = true
+ffmpeg.workspace = true
 ring.workspace = true
 serde.workspace = true
 shuttercast-codec.workspace = true

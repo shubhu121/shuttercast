@@ -46,7 +46,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{BOOL, ComObject, GUID, IUnknown, Interface, PCWSTR, PWSTR, Ref, implement, w};
 
-use crate::{Device, Error, Format, Result, VirtualCamera};
+use crate::{Device, Error, Format, PixelFormat, Result, VirtualCamera};
 
 const CAMERA_ID: &str = "mf";
 const FRIENDLY_NAME: &str = "Shuttercast";
@@ -1245,9 +1245,20 @@ pub fn devices() -> Result<Vec<Device>> {
     }
 }
 
+pub fn formats(_id: &str) -> &'static [PixelFormat] {
+    &[PixelFormat::Yuyv]
+}
+
 pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
     if id != CAMERA_ID {
         return Err(Error::NotFound(id.to_string()));
+    }
+    if format.pixel != PixelFormat::Yuyv {
+        return Err(Error::FormatRejected(
+            format.width,
+            format.height,
+            format.pixel,
+        ));
     }
     let build = build_number();
     if !build.is_some_and(|build| build >= MIN_BUILD) {
@@ -1316,5 +1327,24 @@ pub fn hint() -> Option<String> {
         Some(format!(
             "the Shuttercast virtual camera needs Windows 11 (build {MIN_BUILD} or newer); {detail}"
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_is_idempotent() {
+        let format = Format::new(640, 360);
+        let mut camera = WindowsCamera {
+            format,
+            frame_size: format.frame_size(),
+            shared: Arc::new(Shared::new(format)),
+            worker: None,
+        };
+        assert!(camera.close().is_ok());
+        assert!(camera.close().is_ok());
+        assert_eq!(camera.format().pixel, PixelFormat::Yuyv);
     }
 }

@@ -1,30 +1,35 @@
 use std::collections::{HashSet, VecDeque};
+use std::io::{self, IoSlice};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ring::rand::{SecureRandom, SystemRandom};
 use rustls::ServerConfig;
-use tokio::io::WriteHalf;
+use tokio::io::{AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::MEDIA_PORT_USB;
 use crate::PROTOCOL_VERSION;
 use crate::clock::monotonic_us;
 use crate::control::{
-    self, ErrorMessage, Feedback, Hello, Message, PairRequest, PairResult, Ping, Pong,
+    self, CameraState, ErrorMessage, Feedback, Hello, Message, PairRequest, PairResult, Ping, Pong,
     RECORD_MEDIA, RecordReader, SenderStats, SetCamera, SetMirror, SetRotation, SetTorch, SetZoom,
     StartStream, StreamReady, StreamStopped,
 };
-use crate::crypto::{self, MediaKey};
+use crate::crypto::{self, DOMAIN_ECHO, DOMAIN_MEDIA, DOMAIN_PROBE, MediaKey};
 use crate::discovery::Advertiser;
 use crate::error::{Error, Result};
 use crate::packet::{
-    FLAG_CONFIG, FLAG_ECHO, FLAG_KEY, FLAG_MIRROR, Fragmenter, HEADER_LEN, Header, Kind,
-    MAX_TCP_PAYLOAD, MAX_UDP_PAYLOAD,
+    FLAG_CONFIG, FLAG_DISCONT, FLAG_ECHO, FLAG_KEY, FLAG_MIRROR, FRAME_ID_MASK, Fragmenter,
+    HEADER_LEN, Header, Kind, MAX_MEDIA_SEQ, MAX_UDP_PAYLOAD, MAX_USB_PAYLOAD, PROBE_SEQ_BIT,
+    Packet, with_rotation,
 };
 use crate::rate::RateController;
 use crate::session::{
@@ -38,6 +43,28 @@ const MAX_QUEUED_FRAMES: usize = 8;
 const MAX_CONNECTIONS: usize = 8;
 const MIN_BITRATE_KBPS: u32 = 300;
 const MAX_BITRATE_KBPS: u32 = 100_000;
+/// Max v2 wire packet: `13 + 1200 + 16 = 1229` bytes, prefixed by `u16_be` on USB bulk.
+const MAX_USB_FRAME_LEN: usize = HEADER_LEN + MAX_USB_PAYLOAD + crypto::TAG_LEN;
+/// Sealed USB fragments gathered into a single `write_vectored` call. A 720p
+/// forced IDR is ~70-90 fragments, so one frame becomes 1-2 writes instead of
+/// 90 syscalls over `adb forward`.
+const USB_WRITE_BATCH: usize = 96;
+
+/// Test-only ceiling override, keyed by USB media port: `(port as u64) << 32 | ceiling`.
+/// Production always uses `MAX_MEDIA_SEQ`.
+#[doc(hidden)]
+pub static TEST_USB_SEQ_CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// Test-only clock-epoch shift (µs) applied to the phone's `monotonic_us`
+/// readings (probe echoes, Ping/Pong, and `capture_us`), simulating a sender
+/// process whose monotonic epoch differs from the receiver's. Production
+/// always leaves this at 0.
+#[doc(hidden)]
+pub static TEST_CLOCK_EPOCH_OFFSET_US: AtomicI64 = AtomicI64::new(0);
+
+fn phone_clock_us() -> u64 {
+    monotonic_us().wrapping_add_signed(TEST_CLOCK_EPOCH_OFFSET_US.load(Ordering::Relaxed))
+}
 
 pub trait ClientApproval: Send + Sync {
     fn is_approved(&self, client_id: &str) -> bool;
@@ -100,8 +127,10 @@ pub enum SenderEvent {
 
 struct MediaFrame {
     kind: Kind,
-    id: u32,
-    timestamp_us: u32,
+    /// 15-bit serial frame identifier.
+    id: u16,
+    /// 90 kHz 16-bit timestamp.
+    ts16: u16,
     flags: u8,
     data: Vec<u8>,
 }
@@ -157,17 +186,25 @@ struct Shared {
     events: mpsc::UnboundedSender<SenderEvent>,
     media: Mutex<Option<Arc<MediaChannel>>>,
     codec_config: Mutex<Option<Vec<u8>>>,
-    frame_counter: AtomicU32,
-    audio_counter: AtomicU32,
+    frame_counter: AtomicU16,
     drop_counter: AtomicU64,
+    pending_discont: AtomicBool,
+    capture_us: AtomicU64,
+    media_port: AtomicU16,
     owner: watch::Sender<u64>,
     generation: AtomicU64,
     connections: AtomicUsize,
+    outbound: Mutex<Option<(u64, mpsc::UnboundedSender<Message>)>>,
 }
 
 impl Shared {
     fn emit(&self, event: SenderEvent) {
         let _ = self.events.send(event);
+    }
+
+    fn record_drop(&self) {
+        self.drop_counter.fetch_add(1, Ordering::Relaxed);
+        self.pending_discont.store(true, Ordering::Relaxed);
     }
 
     fn hello(&self) -> Hello {
@@ -187,6 +224,7 @@ impl Shared {
     fn end_session(&self) {
         let previous = self.media.lock().unwrap().take();
         if previous.is_some() {
+            self.media_port.store(0, Ordering::Relaxed);
             self.emit(SenderEvent::StreamStopped);
         }
     }
@@ -198,10 +236,28 @@ impl Shared {
             .is_some_and(|channel| channel.session_id == session_id)
         {
             *media = None;
+            self.media_port.store(0, Ordering::Relaxed);
             drop(media);
             self.emit(SenderEvent::StreamStopped);
         }
     }
+}
+
+/// Ensures every media-loop exit (including errors and panics) ends the session.
+struct EndSessionOnDrop(Arc<Shared>, u32);
+
+impl Drop for EndSessionOnDrop {
+    fn drop(&mut self) {
+        self.0.end_session_for(self.1);
+    }
+}
+
+/// Both TLS-exporter keys are retained: `s2r` seals media/echoes-free media,
+/// `r2s` seals probes and echoes. `epoch` increments on every `StartStream`.
+struct MediaKeys {
+    s2r: Arc<MediaKey>,
+    r2s: Arc<MediaKey>,
+    epoch: AtomicU8,
 }
 
 type Writer = Arc<AsyncMutex<WriteHalf<TlsStream<TcpStream>>>>;
@@ -219,10 +275,7 @@ impl Session {
     }
 
     fn on_feedback(&mut self, feedback: &Feedback, shared: &Shared) {
-        if let Some(target) = self
-            .rate
-            .on_feedback(feedback.loss_permille, feedback.received_kbps)
-        {
+        if let Some(target) = self.rate.on_feedback(feedback) {
             shared.emit(SenderEvent::BitrateChanged(target));
         }
     }
@@ -238,6 +291,7 @@ impl Drop for Session {
 
 struct ConnectionGuard {
     shared: Arc<Shared>,
+    generation: u64,
     session: Option<u32>,
     connected: bool,
 }
@@ -247,6 +301,14 @@ impl Drop for ConnectionGuard {
         if let Some(session_id) = self.session {
             self.shared.end_session_for(session_id);
         }
+        let mut outbound = self.shared.outbound.lock().unwrap();
+        if outbound
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == self.generation)
+        {
+            *outbound = None;
+        }
+        drop(outbound);
         if self.connected {
             self.shared.emit(SenderEvent::ClientDisconnected);
         }
@@ -305,12 +367,15 @@ impl Sender {
             events,
             media: Mutex::new(None),
             codec_config: Mutex::new(None),
-            frame_counter: AtomicU32::new(0),
-            audio_counter: AtomicU32::new(0),
+            frame_counter: AtomicU16::new(0),
             drop_counter: AtomicU64::new(0),
+            pending_discont: AtomicBool::new(false),
+            capture_us: AtomicU64::new(0),
+            media_port: AtomicU16::new(0),
             owner,
             generation: AtomicU64::new(0),
             connections: AtomicUsize::new(0),
+            outbound: Mutex::new(None),
         });
         let (shutdown, shutdown_rx) = oneshot::channel();
         tokio::spawn(accept_loop(
@@ -339,6 +404,12 @@ impl Sender {
         crypto::pairing_code(&self.shared.fingerprint)
     }
 
+    /// Media listening port of the active UDP / USB bulk stream (`0` when idle).
+    #[doc(hidden)]
+    pub fn media_port(&self) -> u16 {
+        self.shared.media_port.load(Ordering::Relaxed)
+    }
+
     pub fn take_events(&mut self) -> Option<mpsc::UnboundedReceiver<SenderEvent>> {
         self.events.take()
     }
@@ -349,6 +420,15 @@ impl Sender {
 
     pub fn set_codec_config(&self, config: Vec<u8>) {
         *self.shared.codec_config.lock().unwrap() = Some(config);
+    }
+
+    /// Push the authoritative camera/torch/mirror/zoom state to the connected
+    /// receiver so both UIs stay in sync after local or remote changes.
+    pub fn send_camera_state(&self, state: CameraState) -> bool {
+        let Some((_, outbound)) = self.shared.outbound.lock().unwrap().clone() else {
+            return false;
+        };
+        outbound.send(Message::CameraState(state)).is_ok()
     }
 
     pub fn push_video(
@@ -366,57 +446,53 @@ impl Sender {
             .unwrap()
             .clone()
             .ok_or(Error::NotStreaming)?;
-        let id = self.shared.frame_counter.fetch_add(1, Ordering::Relaxed);
-        let mut flags = crate::packet::with_rotation(0, (rotation / 90) as u8 & 0b11);
+        let id = self.shared.frame_counter.fetch_add(1, Ordering::Relaxed) & FRAME_ID_MASK;
+        let ts16 = (timestamp_us.saturating_mul(90) / 1000) as u16;
+        let mut flags = with_rotation(0, (rotation / 90) as u8 & 0b11);
         if mirror {
             flags |= FLAG_MIRROR;
         }
-        let data = if keyframe {
+        let config = if keyframe {
             flags |= FLAG_KEY;
-            match self.shared.codec_config.lock().unwrap().as_ref() {
-                Some(config) => {
-                    flags |= FLAG_CONFIG;
-                    let mut joined = Vec::with_capacity(config.len() + data.len());
-                    joined.extend_from_slice(config);
-                    joined.extend_from_slice(data);
-                    joined
-                }
-                None => data.to_vec(),
+            if self.shared.pending_discont.swap(false, Ordering::Relaxed) {
+                flags |= FLAG_DISCONT;
             }
+            self.shared.codec_config.lock().unwrap().clone()
         } else {
-            data.to_vec()
+            None
         };
+        let config_len = config.as_ref().map_or(0, Vec::len);
+        if config_len > 0 {
+            flags |= FLAG_CONFIG;
+        }
+        // Single owned copy into the queued frame; fragment/seal scratch buffers
+        // are reused by the media loop.
+        let mut bytes = Vec::with_capacity(config_len + data.len());
+        if let Some(config) = config {
+            bytes.extend_from_slice(&config);
+        }
+        bytes.extend_from_slice(data);
+        self.shared.capture_us.store(
+            timestamp_us.wrapping_add_signed(TEST_CLOCK_EPOCH_OFFSET_US.load(Ordering::Relaxed)),
+            Ordering::Relaxed,
+        );
         let dropped = channel.push(MediaFrame {
             kind: Kind::Video,
             id,
-            timestamp_us: timestamp_us as u32,
+            ts16,
             flags,
-            data,
+            data: bytes,
         });
         if dropped {
-            self.shared.drop_counter.fetch_add(1, Ordering::Relaxed);
+            self.shared.record_drop();
             self.shared.emit(SenderEvent::KeyframeRequested);
         }
         Ok(())
     }
 
-    pub fn push_audio(&self, data: &[u8], timestamp_us: u64) -> Result<()> {
-        let channel = self
-            .shared
-            .media
-            .lock()
-            .unwrap()
-            .clone()
-            .ok_or(Error::NotStreaming)?;
-        let id = self.shared.audio_counter.fetch_add(1, Ordering::Relaxed);
-        channel.push(MediaFrame {
-            kind: Kind::Audio,
-            id,
-            timestamp_us: timestamp_us as u32,
-            flags: 0,
-            data: data.to_vec(),
-        });
-        Ok(())
+    /// Audio is reserved in protocol v2 and never streamed.
+    pub fn push_audio(&self, _data: &[u8], _timestamp_us: u64) -> Result<()> {
+        Err(Error::Protocol("audio not supported in protocol v2".into()))
     }
 
     pub fn stop(&mut self) {
@@ -499,14 +575,19 @@ async fn serve(
         .1
         .export_keying_material([0u8; 32], crypto::EXPORTER_LABEL, None)
         .map_err(|err| Error::Tls(err.to_string()))?;
-    let (sender_to_receiver, _) = crypto::derive_keys(&secret)?;
-    let key = Arc::new(sender_to_receiver);
+    let (key_s2r, key_r2s) = crypto::derive_keys(&secret)?;
+    let keys = Arc::new(MediaKeys {
+        s2r: Arc::new(key_s2r),
+        r2s: Arc::new(key_r2s),
+        epoch: AtomicU8::new(0),
+    });
 
     let (mut reader, writer) = tokio::io::split(tls);
     let writer: Writer = Arc::new(AsyncMutex::new(writer));
     let mut records = RecordReader::new();
     let mut guard = ConnectionGuard {
         shared: shared.clone(),
+        generation,
         session: None,
         connected: false,
     };
@@ -514,9 +595,15 @@ async fn serve(
     let mut session: Option<Session> = None;
 
     send(&writer, &Message::Hello(shared.hello())).await?;
+    let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+    *shared.outbound.lock().unwrap() = Some((generation, outbound_tx));
 
     loop {
         let message = tokio::select! {
+            Some(outbound) = outbound_rx.recv() => {
+                send(&writer, &outbound).await?;
+                continue;
+            }
             changed = owner.changed() => {
                 if changed.is_err() || (guard.session.is_some() && *owner.borrow() != generation) {
                     break;
@@ -538,7 +625,7 @@ async fn serve(
         let flow = handle(
             &shared,
             &writer,
-            &key,
+            &keys,
             peer,
             generation,
             message,
@@ -561,7 +648,7 @@ async fn serve(
 async fn handle(
     shared: &Arc<Shared>,
     writer: &Writer,
-    key: &Arc<MediaKey>,
+    keys: &Arc<MediaKeys>,
     peer: SocketAddr,
     generation: u64,
     message: Message,
@@ -623,11 +710,22 @@ async fn handle(
             });
         }
         Message::StartStream(start) => {
+            if start.audio.is_some() {
+                send(
+                    writer,
+                    &Message::Error(ErrorMessage {
+                        code: "audio_unsupported".into(),
+                        message: "audio is not supported in protocol v2".into(),
+                    }),
+                )
+                .await?;
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
             if let Some(previous) = session.take() {
                 previous.stop(shared);
             }
             let _ = shared.owner.send(generation);
-            let started = start_session(shared, writer, key, peer, start).await?;
+            let started = start_session(shared, writer, keys, peer, start).await?;
             guard.session = Some(started.session_id);
             *session = Some(started);
         }
@@ -641,18 +739,21 @@ async fn handle(
             };
             send(writer, &Message::StreamStopped(stopped)).await?;
         }
-        Message::KeyframeRequest => shared.emit(SenderEvent::KeyframeRequested),
+        Message::KeyframeRequest => {
+            shared.pending_discont.store(true, Ordering::Relaxed);
+            shared.emit(SenderEvent::KeyframeRequested);
+        }
         Message::Feedback(feedback) => {
             if let Some(session) = session {
                 session.on_feedback(&feedback, shared);
             }
         }
         Message::Ping(Ping { t1 }) => {
-            let t2 = monotonic_us();
+            let t2 = phone_clock_us();
             let pong = Pong {
                 t1,
                 t2,
-                t3: monotonic_us(),
+                t3: phone_clock_us(),
             };
             send(writer, &Message::Pong(pong)).await?;
         }
@@ -674,19 +775,22 @@ async fn handle(
 async fn start_session(
     shared: &Arc<Shared>,
     writer: &Writer,
-    key: &Arc<MediaKey>,
+    keys: &Arc<MediaKeys>,
     peer: SocketAddr,
     start: StartStream,
 ) -> Result<Session> {
+    let epoch = keys.epoch.fetch_add(1, Ordering::Relaxed);
     let mut bytes = [0u8; 4];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| Error::Tls("the system random number generator failed".into()))?;
-    let session_id = u32::from_be_bytes(bytes);
+    // The v2 header carries a 14-bit session id; keep the in-memory id identical.
+    let session_id = u32::from_be_bytes(bytes) & 0x3FFF;
     let channel = Arc::new(MediaChannel::new(session_id));
     *shared.media.lock().unwrap() = Some(channel.clone());
     shared.frame_counter.store(0, Ordering::Relaxed);
-    shared.audio_counter.store(0, Ordering::Relaxed);
+    shared.pending_discont.store(false, Ordering::Relaxed);
+    shared.capture_us.store(0, Ordering::Relaxed);
     let counters = Arc::new(Counters::default());
     let (cancel, cancelled) = oneshot::channel();
 
@@ -699,12 +803,14 @@ async fn start_session(
             };
             let socket = UdpSocket::bind(bind).await?;
             let media_port = socket.local_addr()?.port();
+            shared.media_port.store(media_port, Ordering::Relaxed);
             let destination = SocketAddr::new(peer.ip(), start.media_port);
             let task = tokio::spawn(run_udp_media(
                 shared.clone(),
                 socket,
                 channel,
-                key.clone(),
+                keys.clone(),
+                epoch,
                 destination,
                 counters,
                 writer.clone(),
@@ -717,13 +823,48 @@ async fn start_session(
                 encrypted: true,
             }
         }
+        Transport::Usb => {
+            let port = if start.media_port == 0 {
+                MEDIA_PORT_USB
+            } else {
+                start.media_port
+            };
+            let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+            let media_port = listener.local_addr()?.port();
+            shared.media_port.store(media_port, Ordering::Relaxed);
+            let task = tokio::spawn(run_usb_media(
+                shared.clone(),
+                listener,
+                channel,
+                keys.clone(),
+                epoch,
+                counters,
+                writer.clone(),
+                cancelled,
+            ));
+            supervise(shared, session_id, task);
+            StreamReady {
+                session_id,
+                media_port,
+                encrypted: true,
+            }
+        }
+        #[allow(deprecated)]
         Transport::Tcp => {
-            let task = tokio::spawn(run_tcp_media(channel, writer.clone(), counters, cancelled));
+            let task = tokio::spawn(run_tcp_media(
+                shared.clone(),
+                channel,
+                keys.clone(),
+                epoch,
+                counters,
+                writer.clone(),
+                cancelled,
+            ));
             supervise(shared, session_id, task);
             StreamReady {
                 session_id,
                 media_port: 0,
-                encrypted: false,
+                encrypted: true,
             }
         }
     };
@@ -736,10 +877,15 @@ async fn start_session(
         .video
         .bitrate_kbps
         .clamp(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS);
+    let floor = start
+        .video
+        .quality
+        .bitrate_floor(ceiling)
+        .clamp(MIN_BITRATE_KBPS, ceiling);
     Ok(Session {
         session_id,
         cancel: Some(cancel),
-        rate: RateController::new(MIN_BITRATE_KBPS, ceiling),
+        rate: RateController::new(floor, ceiling),
     })
 }
 
@@ -748,9 +894,85 @@ fn supervise(shared: &Arc<Shared>, session_id: u32, task: tokio::task::JoinHandl
     tokio::spawn(async move {
         if task.await.is_err() {
             tracing::error!(session_id, "the media task panicked");
-            shared.end_session_for(session_id);
         }
+        shared.end_session_for(session_id);
     });
+}
+
+fn usb_seq_ceiling(port: u16) -> u32 {
+    let raw = TEST_USB_SEQ_CEILING.load(Ordering::Relaxed);
+    if (raw >> 32) as u16 == port {
+        (raw & u64::from(u32::MAX)) as u32
+    } else {
+        MAX_MEDIA_SEQ
+    }
+}
+
+fn seq_exhausted(fragmenter: &Fragmenter, ceiling: u32) -> bool {
+    fragmenter.exhausted() || fragmenter.seq() >= ceiling
+}
+
+/// Reusable batch of framed USB bulk packets: each slot holds
+/// `[u16_be length | 13-byte header | sealed payload]` so it can be emitted as
+/// a single `IoSlice` in a batched `write_vectored` call.
+struct UsbBatch {
+    slots: Vec<Vec<u8>>,
+    count: usize,
+}
+
+impl UsbBatch {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            count: 0,
+        }
+    }
+
+    fn push(&mut self, len: u16, header: &[u8; HEADER_LEN], payload: &[u8]) {
+        if self.slots.len() <= self.count {
+            self.slots.push(Vec::with_capacity(MAX_USB_FRAME_LEN));
+        }
+        let slot = &mut self.slots[self.count];
+        slot.clear();
+        slot.extend_from_slice(&len.to_be_bytes());
+        slot.extend_from_slice(header);
+        slot.extend_from_slice(payload);
+        self.count += 1;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    async fn flush<W>(&mut self, writer: &mut W) -> io::Result<()>
+    where
+        W: AsyncWrite + Unpin,
+    {
+        let mut slices: Vec<IoSlice<'_>> = self.slots[..self.count]
+            .iter()
+            .map(|slot| IoSlice::new(slot))
+            .collect();
+        while !slices.iter().all(|slice| slice.is_empty()) {
+            let written = writer.write_vectored(&slices).await?;
+            if written == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "usb bulk media write stalled",
+                ));
+            }
+            let mut remaining = written;
+            for slice in &mut slices {
+                let consumed = remaining.min(slice.len());
+                IoSlice::advance(slice, consumed);
+                remaining -= consumed;
+                if remaining == 0 {
+                    break;
+                }
+            }
+        }
+        self.count = 0;
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -758,37 +980,47 @@ async fn run_udp_media(
     shared: Arc<Shared>,
     socket: UdpSocket,
     channel: Arc<MediaChannel>,
-    key: Arc<MediaKey>,
+    keys: Arc<MediaKeys>,
+    epoch: u8,
     initial_destination: SocketAddr,
     counters: Arc<Counters>,
     writer: Writer,
     mut cancelled: oneshot::Receiver<()>,
 ) {
+    let _end = EndSessionOnDrop(shared.clone(), channel.session_id);
     let mut destination = initial_destination;
     let mut fragmenter = Fragmenter::new(channel.session_id, MAX_UDP_PAYLOAD);
-    let mut buf = vec![0u8; 2048];
-    let mut datagram = Vec::with_capacity(HEADER_LEN + MAX_UDP_PAYLOAD + crypto::TAG_LEN);
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut buf = vec![0u8; MAX_USB_FRAME_LEN + 64];
+    let mut datagram = Vec::with_capacity(MAX_USB_FRAME_LEN);
+    let mut last_probe_seq = 0u32;
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     loop {
         tokio::select! {
             _ = &mut cancelled => break,
             frame = channel.next() => {
-                if fragmenter.seq() > u32::MAX / 2 {
-                    tracing::warn!("the packet counter is exhausted, ending the session");
-                    shared.end_session_for(channel.session_id);
+                if fragmenter.exhausted() {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
                     break;
                 }
-                let packets = match fragmenter.split(frame.kind, frame.id, frame.timestamp_us, frame.flags, &frame.data) {
-                    Ok(packets) => packets,
-                    Err(err) => {
-                        tracing::warn!(%err, "cannot fragment a frame");
-                        continue;
+                if let Err(err) = fragmenter.split_into(
+                    frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
+                ) {
+                    tracing::warn!(%err, "cannot fragment a frame");
+                    shared.record_drop();
+                    shared.emit(SenderEvent::KeyframeRequested);
+                    if fragmenter.exhausted() {
+                        break;
                     }
-                };
+                    continue;
+                }
                 let mut failed = false;
-                for mut packet in packets {
+                for packet in &mut packets {
                     let header = packet.header.encode();
-                    if key.seal(&header, &mut packet.payload).is_err() {
+                    if keys.s2r.seal(&header, &mut packet.payload, DOMAIN_MEDIA, epoch).is_err() {
                         failed = true;
                         break;
                     }
@@ -802,37 +1034,69 @@ async fn run_udp_media(
                     }
                 }
                 if failed {
+                    shared.record_drop();
                     shared.emit(SenderEvent::KeyframeRequested);
-                    continue;
+                } else {
+                    counters.frames.fetch_add(1, Ordering::Relaxed);
+                    counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
                 }
-                counters.frames.fetch_add(1, Ordering::Relaxed);
-                counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                if fragmenter.exhausted() {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
+                    break;
+                }
             }
             received = socket.recv_from(&mut buf) => {
                 let Ok((len, source)) = received else { continue };
-                if source.ip() != initial_destination.ip() || len < HEADER_LEN {
+                if source.ip() != initial_destination.ip() || len < HEADER_LEN + 8 {
                     continue;
                 }
-                let Ok(header) = Header::decode(&buf[..len]) else { continue };
-                if header.kind != Kind::Probe || header.is_echo() {
+                let Ok(raw13) = <[u8; HEADER_LEN]>::try_from(&buf[..HEADER_LEN]) else {
+                    continue;
+                };
+                let Ok(header) = Header::decode(&raw13) else { continue };
+                if header.kind != Kind::Probe
+                    || header.is_echo()
+                    || header.session_id != channel.session_id
+                    || header.seq < PROBE_SEQ_BIT
+                    || header.seq <= last_probe_seq
+                {
                     continue;
                 }
+                let mut payload = buf[HEADER_LEN..len].to_vec();
+                if payload.len() != 8 + crypto::TAG_LEN
+                    || keys
+                        .r2s
+                        .open(&raw13, &mut payload, DOMAIN_PROBE, epoch)
+                        .is_err()
+                    || payload.len() != 8
+                {
+                    continue;
+                }
+                last_probe_seq = header.seq;
                 destination = source;
-                let reply = Header {
+                let echo = Header {
                     kind: Kind::Probe,
-                    session_id: channel.session_id,
+                    session_id: header.session_id,
                     seq: header.seq,
                     frame_id: 0,
-                    timestamp_us: 0,
+                    ts16: 0,
                     flags: FLAG_ECHO,
                     frag_index: 0,
-                    frag_count: 1,
                 };
-                datagram.clear();
-                datagram.extend_from_slice(&reply.encode());
-                datagram.extend_from_slice(&buf[HEADER_LEN..len]);
-                datagram.extend_from_slice(&monotonic_us().to_be_bytes());
-                let _ = socket.send_to(&datagram, source).await;
+                let echo_header = echo.encode();
+                let mut echo_payload = Vec::with_capacity(16);
+                echo_payload.extend_from_slice(&payload);
+                echo_payload.extend_from_slice(&phone_clock_us().to_be_bytes());
+                if keys
+                    .r2s
+                    .seal(&echo_header, &mut echo_payload, DOMAIN_ECHO, epoch)
+                    .is_ok()
+                {
+                    datagram.clear();
+                    datagram.extend_from_slice(&echo_header);
+                    datagram.extend_from_slice(&echo_payload);
+                    let _ = socket.send_to(&datagram, source).await;
+                }
             }
             _ = ticker.tick() => {
                 let stats = take_stats(&counters, &shared);
@@ -842,50 +1106,172 @@ async fn run_udp_media(
     }
 }
 
-async fn run_tcp_media(
+#[allow(clippy::too_many_arguments)]
+async fn run_usb_media(
+    shared: Arc<Shared>,
+    listener: TcpListener,
     channel: Arc<MediaChannel>,
-    writer: Writer,
+    keys: Arc<MediaKeys>,
+    epoch: u8,
     counters: Arc<Counters>,
+    control_writer: Writer,
     mut cancelled: oneshot::Receiver<()>,
 ) {
-    let mut fragmenter = Fragmenter::new(channel.session_id, MAX_TCP_PAYLOAD);
-    let mut ticker = tokio::time::interval(Duration::from_secs(1));
+    let _end = EndSessionOnDrop(shared.clone(), channel.session_id);
+    let ceiling = usb_seq_ceiling(listener.local_addr().map(|addr| addr.port()).unwrap_or(0));
+    let mut usb_stream = tokio::select! {
+        _ = &mut cancelled => return,
+        accepted = listener.accept() => match accepted {
+            Ok((stream, _peer)) => stream,
+            Err(err) => {
+                tracing::warn!(%err, "cannot accept a usb bulk media connection");
+                return;
+            }
+        }
+    };
+    let _ = usb_stream.set_nodelay(true);
+    let mut fragmenter = Fragmenter::new(channel.session_id, MAX_USB_PAYLOAD);
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut batch = UsbBatch::new();
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
     loop {
         tokio::select! {
             _ = &mut cancelled => break,
             frame = channel.next() => {
-                let packets = match fragmenter.split(frame.kind, frame.id, frame.timestamp_us, frame.flags, &frame.data) {
-                    Ok(packets) => packets,
-                    Err(err) => {
-                        tracing::warn!(%err, "cannot fragment a frame");
-                        continue;
+                if seq_exhausted(&fragmenter, ceiling) {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
+                    break;
+                }
+                if let Err(err) = fragmenter.split_into(
+                    frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
+                ) {
+                    tracing::warn!(%err, "cannot fragment a frame");
+                    shared.record_drop();
+                    shared.emit(SenderEvent::KeyframeRequested);
+                    if seq_exhausted(&fragmenter, ceiling) {
+                        break;
                     }
-                };
+                    continue;
+                }
                 let mut failed = false;
-                for packet in packets {
+                for packet in &mut packets {
+                    let header = packet.header.encode();
+                    if keys.s2r.seal(&header, &mut packet.payload, DOMAIN_MEDIA, epoch).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    let len = HEADER_LEN + packet.payload.len();
+                    if len > MAX_USB_FRAME_LEN || len > u16::MAX as usize {
+                        failed = true;
+                        break;
+                    }
+                    batch.push(len as u16, &header, &packet.payload);
+                    if batch.count >= USB_WRITE_BATCH
+                        && batch.flush(&mut usb_stream).await.is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                if !failed
+                    && !batch.is_empty()
+                    && batch.flush(&mut usb_stream).await.is_err()
+                {
+                    failed = true;
+                }
+                if failed {
+                    tracing::warn!("usb bulk media write failed, ending the session");
+                    shared.record_drop();
+                    shared.emit(SenderEvent::KeyframeRequested);
+                    break;
+                }
+                counters.frames.fetch_add(1, Ordering::Relaxed);
+                counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                if seq_exhausted(&fragmenter, ceiling) {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                let stats = take_stats(&counters, &shared);
+                let _ = send(&control_writer, &Message::Stats(stats)).await;
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tcp_media(
+    shared: Arc<Shared>,
+    channel: Arc<MediaChannel>,
+    keys: Arc<MediaKeys>,
+    epoch: u8,
+    counters: Arc<Counters>,
+    writer: Writer,
+    mut cancelled: oneshot::Receiver<()>,
+) {
+    let _end = EndSessionOnDrop(shared.clone(), channel.session_id);
+    let mut fragmenter = Fragmenter::new(channel.session_id, MAX_USB_PAYLOAD);
+    let mut packets: Vec<Packet> = Vec::new();
+    let mut body = Vec::with_capacity(MAX_USB_FRAME_LEN);
+    let mut ticker = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(1),
+        Duration::from_secs(1),
+    );
+    loop {
+        tokio::select! {
+            _ = &mut cancelled => break,
+            frame = channel.next() => {
+                if fragmenter.exhausted() {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
+                    break;
+                }
+                if let Err(err) = fragmenter.split_into(
+                    frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
+                ) {
+                    tracing::warn!(%err, "cannot fragment a frame");
+                    shared.record_drop();
+                    shared.emit(SenderEvent::KeyframeRequested);
+                    if fragmenter.exhausted() {
+                        break;
+                    }
+                    continue;
+                }
+                let mut failed = false;
+                for packet in &mut packets {
+                    let header = packet.header.encode();
+                    if keys.s2r.seal(&header, &mut packet.payload, DOMAIN_MEDIA, epoch).is_err() {
+                        failed = true;
+                        break;
+                    }
+                    body.clear();
+                    body.extend_from_slice(&header);
+                    body.extend_from_slice(&packet.payload);
                     let mut writer = writer.lock().await;
-                    if let Err(err) = control::write_record(&mut *writer, RECORD_MEDIA, &packet.encode()).await {
+                    if let Err(err) = control::write_record(&mut *writer, RECORD_MEDIA, &body).await {
                         tracing::warn!(%err, "cannot write a media record");
                         failed = true;
                         break;
                     }
                 }
                 if failed {
+                    shared.record_drop();
+                    shared.emit(SenderEvent::KeyframeRequested);
                     break;
                 }
                 counters.frames.fetch_add(1, Ordering::Relaxed);
                 counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                if fragmenter.exhausted() {
+                    tracing::warn!("the media sequence space is exhausted, ending the session");
+                    break;
+                }
             }
             _ = ticker.tick() => {
-                let frames = counters.frames.swap(0, Ordering::Relaxed);
-                let bytes = counters.bytes.swap(0, Ordering::Relaxed);
-                let stats = SenderStats {
-                    fps: frames as u32,
-                    bitrate_kbps: (bytes * 8 / 1000) as u32,
-                    dropped_frames: 0,
-                };
-                let mut writer = writer.lock().await;
-                let _ = control::write_message(&mut *writer, &Message::Stats(stats)).await;
+                let stats = take_stats(&counters, &shared);
+                let _ = send(&writer, &Message::Stats(stats)).await;
             }
         }
     }
@@ -894,9 +1280,11 @@ async fn run_tcp_media(
 fn take_stats(counters: &Counters, shared: &Shared) -> SenderStats {
     let frames = counters.frames.swap(0, Ordering::Relaxed);
     let bytes = counters.bytes.swap(0, Ordering::Relaxed);
+    let capture = shared.capture_us.load(Ordering::Relaxed);
     SenderStats {
         fps: frames as u32,
         bitrate_kbps: (bytes * 8 / 1000) as u32,
         dropped_frames: shared.drop_counter.load(Ordering::Relaxed),
+        capture_us: (capture != 0).then_some(capture),
     }
 }

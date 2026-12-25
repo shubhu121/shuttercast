@@ -7,7 +7,7 @@ pub(crate) const MAGIC: u32 = u32::from_be_bytes(*b"SCVC");
 pub(crate) const VERSION: u32 = 1;
 pub(crate) const FPS: u32 = 30;
 const SLOT_HEADER: usize = 8;
-const MAX_SLOTS: u32 = 8;
+const MAX_SLOTS: u32 = 3;
 
 #[repr(C)]
 #[allow(dead_code)]
@@ -21,7 +21,7 @@ struct Header {
     slots: AtomicU32,
     reserved: AtomicU32,
     published: AtomicU64,
-    epoch: u64,
+    epoch: AtomicU64,
 }
 
 const HEADER_SIZE: usize = std::mem::size_of::<Header>();
@@ -47,6 +47,7 @@ pub(crate) struct Reader {
     frame_size: usize,
     stride: usize,
     slots: u32,
+    epoch: u64,
     last: u64,
 }
 
@@ -136,6 +137,7 @@ impl Reader {
             frame_size,
             stride,
             slots,
+            epoch: header.epoch.load(Ordering::Acquire),
             last: 0,
         })
     }
@@ -153,6 +155,7 @@ impl Reader {
             && header.fps.load(Ordering::Relaxed) == FPS
             && header.frame_size.load(Ordering::Relaxed) as usize == self.frame_size
             && header.slots.load(Ordering::Relaxed) == self.slots
+            && header.epoch.load(Ordering::Acquire) == self.epoch
     }
 
     pub(crate) fn pending(&mut self) -> bool {
@@ -216,4 +219,16 @@ impl Drop for Reader {
 
 pub(crate) fn probe() -> Option<(u32, u32)> {
     Reader::open().map(|reader| reader.dims())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_header_layout_is_stable() {
+        assert_eq!(HEADER_SIZE, 48);
+        assert_eq!(MAX_SLOTS, 3);
+        assert_eq!(slot_stride(1280 * 720 * 2), 1280 * 720 * 2 + SLOT_HEADER);
+    }
 }

@@ -12,3 +12,4 @@ android/.cxx/
 android/app/src/main/jniLibs/
 *.jks
 *.keystore
+docs/.code_index_snapshot.json

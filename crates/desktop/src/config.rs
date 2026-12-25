@@ -7,11 +7,17 @@ use std::sync::{Arc, Mutex};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use shuttercast_core::receiver::TrustStore;
-use shuttercast_core::session::{Transport, VideoCodec, VideoConfig};
+use shuttercast_core::session::{QualityProfile, Transport, VideoCodec, VideoConfig};
 
-pub const RESOLUTIONS: [(u32, u32); 3] = [(640, 360), (1280, 720), (1920, 1080)];
-pub const FRAME_RATES: [u32; 3] = [15, 30, 60];
 pub const BITRATES: [u32; 4] = [1500, 4000, 8000, 12000];
+
+fn default_vcam_format() -> String {
+    "nv12".into()
+}
+
+fn default_playout_fps_cap() -> u32 {
+    60
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -22,8 +28,15 @@ pub struct Config {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    #[serde(default)]
+    pub quality: QualityProfile,
     pub transport: String,
     pub vcam: String,
+    #[serde(default = "default_vcam_format")]
+    pub vcam_format: String,
+    /// Maximum playout rate in fps for sinks and preview; 0 means uncapped.
+    #[serde(default = "default_playout_fps_cap")]
+    pub playout_fps_cap: u32,
     pub mirror: bool,
     pub auto_connect: bool,
     pub last_address: String,
@@ -38,8 +51,11 @@ impl Default for Config {
             height: 720,
             fps: 30,
             bitrate_kbps: 4000,
+            quality: QualityProfile::default(),
             transport: "udp".into(),
             vcam: "auto".into(),
+            vcam_format: default_vcam_format(),
+            playout_fps_cap: default_playout_fps_cap(),
             mirror: false,
             auto_connect: true,
             last_address: String::new(),
@@ -48,38 +64,35 @@ impl Default for Config {
 }
 
 impl Config {
+    pub fn playout_fps_cap(&self) -> u32 {
+        self.playout_fps_cap
+    }
+
+    pub fn vcam_pixel_format(&self) -> shuttercast_vcam::PixelFormat {
+        match self.vcam_format.as_str() {
+            "nv12" => shuttercast_vcam::PixelFormat::Nv12,
+            _ => shuttercast_vcam::PixelFormat::Yuyv,
+        }
+    }
+
     pub fn video(&self) -> VideoConfig {
         VideoConfig {
             codec: VideoCodec::H264,
             width: self.width,
             height: self.height,
-            fps: self.fps,
+            fps: self.fps.clamp(15, 240),
             bitrate_kbps: self.bitrate_kbps,
             gop_seconds: 1.0,
             low_latency: true,
+            quality: self.quality,
         }
     }
 
     pub fn transport(&self) -> Transport {
-        if self.transport == "tcp" {
-            Transport::Tcp
-        } else {
-            Transport::Udp
+        match self.transport.as_str() {
+            "tcp" | "usb" => Transport::Usb,
+            _ => Transport::Udp,
         }
-    }
-
-    pub fn resolution_index(&self) -> i32 {
-        RESOLUTIONS
-            .iter()
-            .position(|size| *size == (self.width, self.height))
-            .unwrap_or(1) as i32
-    }
-
-    pub fn fps_index(&self) -> i32 {
-        FRAME_RATES
-            .iter()
-            .position(|fps| *fps == self.fps)
-            .unwrap_or(1) as i32
     }
 
     pub fn bitrate_index(&self) -> i32 {
@@ -308,19 +321,55 @@ mod tests {
     #[test]
     fn indexes_follow_the_config() {
         let mut config = Config::default();
-        assert_eq!(config.resolution_index(), 1);
-        assert_eq!(config.fps_index(), 1);
         assert_eq!(config.bitrate_index(), 1);
         config.width = 1920;
         config.height = 1080;
-        config.fps = 60;
+        config.fps = 120;
         config.bitrate_kbps = 12000;
-        assert_eq!(config.resolution_index(), 2);
-        assert_eq!(config.fps_index(), 2);
+        config.quality = QualityProfile::Graphic;
         assert_eq!(config.bitrate_index(), 3);
+        assert_eq!(config.video().fps, 120);
+        assert_eq!((config.video().width, config.video().height), (1920, 1080));
+        assert_eq!(config.video().quality, QualityProfile::Graphic);
         assert_eq!(config.transport(), Transport::Udp);
         config.transport = "tcp".into();
-        assert_eq!(config.transport(), Transport::Tcp);
+        assert_eq!(config.transport(), Transport::Usb);
+        config.transport = "usb".into();
+        assert_eq!(config.transport(), Transport::Usb);
+        config.transport = "udp".into();
+        assert_eq!(config.transport(), Transport::Udp);
+        assert_eq!(config.vcam_format, "nv12");
+        assert_eq!(
+            config.vcam_pixel_format(),
+            shuttercast_vcam::PixelFormat::Nv12
+        );
+        config.vcam_format = "yuyv".into();
+        assert_eq!(
+            config.vcam_pixel_format(),
+            shuttercast_vcam::PixelFormat::Yuyv
+        );
+        config.vcam_format = "legacy".into();
+        assert_eq!(
+            config.vcam_pixel_format(),
+            shuttercast_vcam::PixelFormat::Yuyv
+        );
+    }
+
+    #[test]
+    fn old_config_files_default_to_60_fps_playout_cap() {
+        let config: Config = toml::from_str("vcam = \"none\"\n").unwrap();
+        assert_eq!(config.playout_fps_cap, 60);
+        assert_eq!(config.playout_fps_cap(), 60);
+        assert_eq!(Config::default().playout_fps_cap(), 60);
+    }
+
+    #[test]
+    fn explicit_playout_fps_cap_values_are_preserved() {
+        for fps in [0, 30, 60] {
+            let config: Config = toml::from_str(&format!("playout_fps_cap = {fps}\n")).unwrap();
+            assert_eq!(config.playout_fps_cap, fps);
+            assert_eq!(config.playout_fps_cap(), fps);
+        }
     }
 
     #[test]
@@ -370,8 +419,24 @@ mod tests {
         config.mirror = true;
         config.auto_connect = false;
         config.last_address = "192.168.1.20:4747".into();
+        config.vcam_format = "yuyv".into();
         store.save(&config).unwrap();
         assert_eq!(store.config(), config);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_config_files_default_to_nv12_vcam_format() {
+        let mut config: Config = toml::from_str("vcam = \"none\"\n").unwrap();
+        assert_eq!(config.vcam_format, "nv12");
+        assert_eq!(
+            config.vcam_pixel_format(),
+            shuttercast_vcam::PixelFormat::Nv12
+        );
+        config.vcam_format = "yuyv".into();
+        assert_eq!(
+            config.vcam_pixel_format(),
+            shuttercast_vcam::PixelFormat::Yuyv
+        );
     }
 }
