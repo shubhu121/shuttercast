@@ -32,8 +32,12 @@ control port. TXT properties:
 | `v` | Protocol version, `"2"` |
 | `id` | Device id, lowercase hex; the phone uses the SHA-256 fingerprint of its certificate |
 | `name` | Human readable device name |
-| `code` | Six digit pairing code (section 2) |
+| `ip` | Advertised LAN IPv4/IPv6 address (refreshable when the phone's network changes) |
 | `caps` | Comma separated video codecs, e.g. `h264,hevc,av1` |
+
+The pairing code is **never** advertised in mDNS (or any unauthenticated
+channel); desktop auto-scan can also be disabled in settings so the app does
+not browse mDNS at all.
 
 The receiver browses for the service type and ignores advertisements whose `v`
 is not `"2"`. It may also connect directly to an address (`--connect`), which is
@@ -45,22 +49,36 @@ removed on teardown.
 ## 2. Security and pairing
 
 The sender owns a persistent self-signed ECDSA P-256 certificate. Its
-**fingerprint** is the SHA-256 digest of the DER encoding.
+**fingerprint** is the SHA-256 digest of the DER encoding and is advertised as
+`id` for TOFU pinning.
+
+The pairing code is a six-digit value derived from the phone's **private TLS
+key** (never from the public certificate/fingerprint) and the current 5-minute
+time slot:
 
 ```
-pairing_code = zero_pad(u32_be(SHA-256(cert DER)[0..4]) mod 1000000, 6)
+slot = floor(now_unix_seconds / 300)
+pairing_code = zero_pad(u32_be(SHA-256(key_pem || u64_be(slot))[0..4]) mod 1000000, 6)
 ```
 
-The sender shows this code in its UI and publishes it over mDNS. The receiver
-trusts on first use (TOFU): on every connection it computes the fingerprint of
-the certificate presented by the sender. If the device id is already pinned,
-the fingerprints must match. Otherwise the receiver displays the code it derived
-and the user confirms that it equals the code on the phone; the fingerprint is
-then pinned for that device id. **Desktop confirmation of the six digit code is
-the sole pairing gate.** The sender runs with `ApprovalPolicy::Auto` and does
-not present a separate phone-side approval prompt; `client_id` (a persistent
-random 32-character hex identifier) remains in `pair_request` and is used for
-paired-device bookkeeping on both sides, not as an independent trust decision.
+The sender shows the current code in its UI; it rotates every 5 minutes. The
+receiver prompts the user to enter the code shown on the phone and sends it in
+`pair_request.code`. The sender validates the current slot (and the previous
+slot across a rollover boundary) before approving a new client; a wrong or
+missing code is rejected with `pair_result.approved = false` and reason
+`invalid or expired pairing code`. Already-approved `client_id` pairs do not
+need the code. The phone-side approval policy is `ApprovalPolicy::Auto` once the
+rotating code matches. The sender limits simultaneous connections via the
+phone's Max connections setting.
+
+TOFU: the receiver computes the certificate fingerprint and pins it for the
+device id when first paired. If pinned, the fingerprint must match; if not,
+entering the rotating code is the pairing gate. `client_id` (persistent random
+32-character hex identifier) remains in `pair_request` for approved-device
+bookkeeping on both sides.
+
+Discovery is optional: the desktop has an Auto-scan setting (default off), and
+the phone can disable LAN mDNS advertisement (connect by IP/port instead).
 
 Media keys are derived from the TLS session with the RFC 5705 exporter:
 
@@ -123,7 +141,7 @@ gop_seconds, low_latency, quality` where `quality` is one of `ultrafast`,
 
 | Message | Fields |
 | --- | --- |
-| `pair_request` | `client_id`, `client_name`, `protocol` |
+| `pair_request` | `client_id`, `client_name`, `protocol`, optional `code` (six-digit rotating pairing code) |
 | `start_stream` | `video`, `audio`, `transport`, `media_port` |
 | `stop_stream` | none |
 | `keyframe_request` | none |
@@ -142,7 +160,8 @@ with `codec` one of `h264`, `hevc`, `vp9`, `av1`. `transport` is `udp` or `usb`.
 or absent for video only; **`audio` must be absent in v2**. Both `Kind::Audio`
 and `AudioCodec` are reserved in the v2 vocabulary; a v2 receiver rejects a
 `start_stream` with audio (and drops/rejects any `Kind::Audio` packet) with an
-`error`. Opus audio and a desktop virtual microphone are deferred to 0.2.
+`error`. Opus audio and a desktop virtual microphone are deferred to 0.2; see
+[`docs/AUDIO_PLAN.md`](AUDIO_PLAN.md) for the integration plan.
 
 ### Handshake
 

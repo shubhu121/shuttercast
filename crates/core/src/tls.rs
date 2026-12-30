@@ -50,6 +50,18 @@ impl Identity {
         Ok(fingerprint(certificate.as_ref()))
     }
 
+    pub fn pairing_code_at(&self, rotation_secs: u64, unix_secs: u64) -> Result<String> {
+        Ok(crate::crypto::rotating_code_at(
+            self.key_pem.as_bytes(),
+            rotation_secs,
+            unix_secs,
+        ))
+    }
+
+    pub fn current_pairing_code(&self, rotation_secs: u64) -> Result<String> {
+        self.pairing_code_at(rotation_secs, crate::crypto::now_unix_secs())
+    }
+
     fn parts(&self) -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
         let certificate = pem::parse(&self.certificate_pem)
             .map_err(|err| Error::Tls(format!("certificate pem: {err}")))?;

@@ -49,36 +49,98 @@ component SmallPill inherits Rectangle {
     }
 }
 
-component Choice inherits Rectangle {
+component Dropdown inherits Rectangle {
     in property <[string]> model;
     in-out property <int> current-index: 0;
-    callback changed();
+    callback changed(int);
+    property <bool> popup-open: popup.is-open;
     height: 44px;
-    border-radius: 10px;
-    background: touch.has-hover ? #262c3a : #1d2230;
-    touch := TouchArea {
-        clicked => {
-            root.current-index = Math.mod(root.current-index + 1, Math.max(1, root.model.length));
-            root.changed();
+    Rectangle {
+        width: parent.width;
+        height: 44px;
+        border-radius: 10px;
+        background: touch.has-hover ? #262c3a : #1d2230;
+        touch := TouchArea {
+            clicked => {
+                popup.show();
+            }
+        }
+        HorizontalLayout {
+            padding-left: 14px;
+            padding-right: 14px;
+            Text {
+                text: root.model[root.current-index];
+                color: #e6e9ef;
+                font-size: 15px;
+                vertical-alignment: center;
+                overflow: elide;
+                horizontal-stretch: 1;
+            }
+            Text {
+                text: root.popup-open ? "^" : "v";
+                color: #8b93a7;
+                font-size: 16px;
+                vertical-alignment: center;
+            }
         }
     }
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        Text {
-            text: root.model[root.current-index];
-            color: #e6e9ef;
-            font-size: 15px;
-            vertical-alignment: center;
-            overflow: elide;
-            horizontal-stretch: 1;
+    popup := PopupWindow {
+        x: 0;
+        y: root.height + 4px;
+        width: root.width;
+        height: root.model.length * 40px + 16px;
+        close-policy: close-on-click-outside;
+        Rectangle {
+            background: #1d2230;
+            border-radius: 10px;
+            border-width: 1px;
+            border-color: #2a3142;
+            VerticalLayout {
+                padding: 8px;
+                for item[i] in root.model: Rectangle {
+                    height: 40px;
+                    border-radius: 6px;
+                    background: i == root.current-index ? #2a3245 : (item-touch.has-hover ? #262c3a : transparent);
+                    item-touch := TouchArea {
+                        clicked => {
+                            root.current-index = i;
+                            popup.close();
+                            root.changed(i);
+                        }
+                    }
+                    Text {
+                        x: 14px;
+                        text: item;
+                        color: #e6e9ef;
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+                }
+            }
         }
-        Text {
-            text: "›";
-            color: #8b93a7;
-            font-size: 20px;
-            vertical-alignment: center;
+    }
+}
+
+component ToggleSwitch inherits Rectangle {
+    in-out property <bool> checked: false;
+    callback toggled(bool);
+    width: 52px;
+    height: 30px;
+    border-radius: 15px;
+    background: root.checked ? #4f8cff : #2a3142;
+    touch := TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
         }
+    }
+    Rectangle {
+        x: root.checked ? root.width - self.width - 3px : 3px;
+        y: 3px;
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        background: #ffffff;
     }
 }
 
@@ -104,26 +166,83 @@ export component AppWindow inherits Window {
     in-out property <[string]> camera-names: [];
     in-out property <int> selected-camera: 0;
     in-out property <bool> torch: false;
+    in-out property <bool> audio-active: false;
+    in-out property <bool> audio-muted: false;
+    in-out property <bool> audio-capable: false;
+    in-out property <bool> audio-permission-granted: false;
+    in-out property <bool> audio-capture-active: false;
+    in-out property <string> audio-error: "";
+    in-out property <string> audio-status: "Microphone status…";
+    in-out property <int> audio-status-tone: 0;
+    in-out property <string> audio-stats: "";
+    in-out property <string> error-message: "";
     in-out property <[ClientItem]> computers: [];
     in-out property <bool> prompt-visible: false;
     in-out property <string> prompt-name: "";
     in-out property <string> prompt-code: "";
+    in-out property <string> pairing-code: "------";
+    in-out property <bool> settings-visible: false;
+    in-out property <int> max-connections-index: 2;
+    in-out property <bool> advertise: true;
 
     callback toggle-requested();
-    callback settings-changed();
+    callback camera-changed(int);
     callback torch-changed(bool);
+    callback audio-mute-changed(bool);
     callback forget-requested(string);
     callback prompt-accepted();
     callback prompt-rejected();
+    callback code-tick();
+    callback settings-open-requested();
+    callback settings-closed();
+    callback max-connections-changed(int);
+    callback advertise-changed(bool);
+
+    Timer {
+        interval: 1000ms;
+        running: root.running || root.streaming;
+        triggered => {
+            root.code-tick();
+        }
+    }
+
+    init => {
+        keys.focus();
+    }
+
+    keys := FocusScope {
+        width: parent.width;
+        height: parent.height;
+        key-pressed(event) => {
+            if (event.text == Key.Escape && root.settings-visible) {
+                root.settings-visible = false;
+                root.settings-closed();
+                return accept;
+            }
+            return reject;
+        }
+    }
 
     VerticalLayout {
         padding: 24px;
         spacing: 16px;
-        Text {
-            text: "Shuttercast";
-            font-size: 28px;
-            font-weight: 700;
-            color: #f2f4f8;
+        HorizontalLayout {
+            spacing: 10px;
+            Text {
+                text: "Shuttercast";
+                font-size: 28px;
+                font-weight: 700;
+                color: #f2f4f8;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+            }
+            SmallPill {
+                text: "Settings";
+                clicked => {
+                    root.settings-open-requested();
+                    root.settings-visible = true;
+                }
+            }
         }
         HorizontalLayout {
             spacing: 10px;
@@ -144,6 +263,43 @@ export component AppWindow inherits Window {
                 color: #8b93a7;
                 wrap: word-wrap;
                 horizontal-stretch: 1;
+            }
+        }
+        HorizontalLayout {
+            spacing: 10px;
+            Rectangle {
+                width: 10px;
+                height: 18px;
+                Rectangle {
+                    y: 4px;
+                    width: 10px;
+                    height: 10px;
+                    border-radius: 5px;
+                    background: root.audio-status-tone == 3 ? #ff6b7a : (root.audio-status-tone == 2 ? #ffb454 : (root.audio-status-tone == 1 ? #3ddc97 : #5d6578));
+                }
+            }
+            Text {
+                text: root.audio-status;
+                font-size: 13px;
+                color: root.audio-status-tone == 3 ? #ff9aa2 : (root.audio-status-tone == 2 ? #ffcf8a : #8b93a7);
+                wrap: word-wrap;
+                horizontal-stretch: 1;
+            }
+        }
+        if root.error-message != "": Rectangle {
+            border-radius: 12px;
+            background: #3a1d22;
+            border-width: 1px;
+            border-color: #7f2f3d;
+            HorizontalLayout {
+                padding: 12px;
+                Text {
+                    text: root.error-message;
+                    font-size: 13px;
+                    color: #ffc2c8;
+                    wrap: word-wrap;
+                    horizontal-stretch: 1;
+                }
             }
         }
         if !root.running: Rectangle {
@@ -237,6 +393,41 @@ export component AppWindow inherits Window {
                     font-size: 13px;
                     color: #c9cfdb;
                 }
+                if root.audio-stats != "": Text {
+                    text: root.audio-stats;
+                    font-size: 13px;
+                    color: #8b93a7;
+                }
+            }
+        }
+        if root.running || root.streaming: Rectangle {
+            border-radius: 16px;
+            background: #171b24;
+            VerticalLayout {
+                padding: 20px;
+                spacing: 6px;
+                alignment: center;
+                Text {
+                    text: "PAIRING CODE";
+                    font-size: 11px;
+                    font-weight: 600;
+                    color: #5d6578;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: root.pairing-code;
+                    font-size: 40px;
+                    font-weight: 700;
+                    color: #4f8cff;
+                    horizontal-alignment: center;
+                }
+                Text {
+                    text: "Enter this code on the computer. It changes every 5 minutes.";
+                    font-size: 12px;
+                    color: #8b93a7;
+                    horizontal-alignment: center;
+                    wrap: word-wrap;
+                }
             }
         }
         Pill {
@@ -255,17 +446,24 @@ export component AppWindow inherits Window {
                 FieldLabel {
                     text: "Camera";
                 }
-                Choice {
+                Dropdown {
+                    width: 100%;
                     model: root.camera-names;
                     current-index <=> root.selected-camera;
-                    changed => {
-                        root.settings-changed();
+                    changed(index) => {
+                        root.camera-changed(index);
                     }
                 }
                 if root.streaming: Pill {
                     text: root.torch ? "Turn the torch off" : "Turn the torch on";
                     clicked => {
                         root.torch-changed(!root.torch);
+                    }
+                }
+                if root.streaming && root.audio-active: Pill {
+                    text: root.audio-muted ? "Unmute microphone" : "Mute microphone";
+                    clicked => {
+                        root.audio-mute-changed(!root.audio-muted);
                     }
                 }
             }
@@ -310,6 +508,81 @@ export component AppWindow inherits Window {
                     color: #5d6578;
                     font-size: 13px;
                     wrap: word-wrap;
+                }
+            }
+        }
+    }
+
+    if root.settings-visible: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+        TouchArea { }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 48px, 340px);
+            height: 400px;
+            border-radius: 16px;
+            background: #171b24;
+            border-width: 1px;
+            border-color: #262c3a;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Settings";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #f2f4f8;
+                }
+                FieldLabel {
+                    text: "Max connections";
+                }
+                Dropdown {
+                    width: 100%;
+                    model: ["1 computer", "2 computers", "4 computers", "8 computers"];
+                    current-index <=> root.max-connections-index;
+                    changed(index) => {
+                        root.max-connections-changed(index);
+                    }
+                }
+                HorizontalLayout {
+                    spacing: 12px;
+                    VerticalLayout {
+                        spacing: 2px;
+                        horizontal-stretch: 1;
+                        Text {
+                            text: "Advertise on LAN";
+                            font-size: 15px;
+                            color: #e6e9ef;
+                        }
+                        Text {
+                            text: "mDNS advertisement; turn off to connect only by IP/port";
+                            font-size: 11px;
+                            color: #8b93a7;
+                            wrap: word-wrap;
+                        }
+                    }
+                    ToggleSwitch {
+                        checked <=> root.advertise;
+                        toggled(on) => {
+                            root.advertise-changed(on);
+                        }
+                    }
+                }
+                Text {
+                    text: "Pairing code refreshes every 5 minutes";
+                    font-size: 12px;
+                    color: #8b93a7;
+                    wrap: word-wrap;
+                }
+                Pill {
+                    text: "Close";
+                    clicked => {
+                        root.settings-visible = false;
+                        root.settings-closed();
+                    }
                 }
             }
         }

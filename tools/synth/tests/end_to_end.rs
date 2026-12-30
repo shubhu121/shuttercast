@@ -303,7 +303,10 @@ async fn connect_v2(
         connect_options(addr, transport, media_addr),
         |hello, code| {
             assert_eq!(hello.protocol, PROTOCOL_VERSION);
-            assert_eq!(code.len(), 6);
+            assert!(
+                code.is_empty(),
+                "pairing code is never advertised or derived from fingerprint"
+            );
             PairingDecision::Accept
         },
     )
@@ -458,6 +461,7 @@ async fn raw_start(
             client_id: "r".repeat(32),
             client_name: "Raw E2E".into(),
             protocol: PROTOCOL_VERSION,
+            code: None,
         }),
     )
     .await
@@ -511,6 +515,7 @@ async fn no_v1_downgrade_and_forged_probe_cannot_redirect_media() {
             client_id: "v1-client".into(),
             client_name: "Legacy".into(),
             protocol: 1,
+            code: None,
         }),
     )
     .await
@@ -722,6 +727,8 @@ async fn steady_state_latency_tracks_injected_delay_across_clock_epochs() {
             audio: vec![],
             advertise: false,
             advertise_address: None,
+            max_connections: 8,
+            pairing_code_rotation_secs: 0,
         };
         let mut sender = Sender::start(config).await.unwrap();
         let _sender_events = sender.take_events().unwrap();

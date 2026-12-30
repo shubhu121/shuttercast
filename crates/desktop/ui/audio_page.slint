@@ -1,0 +1,2088 @@
+import { ScrollView } from "std-widgets.slint";
+component NoiseModeSwitch inherits Rectangle {
+    in-out property <int> mode: 0;
+    callback changed(int);
+
+    width: 246px;
+    height: 36px;
+
+    property <float> selected-pos: root.mode;
+    animate selected-pos { duration: 420ms; easing: ease-out-back; }
+    property <length> seg-width: (root.width - 6px) / 3;
+
+    Rectangle {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height;
+        border-radius: 18px;
+        border-width: 2px;
+        border-color: #ffffff;
+        background: #050608;
+        clip: true;
+
+        Rectangle {
+            x: 5px + root.selected-pos * root.seg-width;
+            y: 4px;
+            width: root.seg-width - 4px;
+            height: parent.height - 8px;
+            border-radius: 14px;
+            background: #ffffff;
+        }
+
+        for label[i] in ["OFF", "ON", "ADVANCE"]: Rectangle {
+            x: 3px + i * root.seg-width;
+            y: 0px;
+            width: root.seg-width;
+            height: parent.height;
+            background: transparent;
+            TouchArea {
+                clicked => {
+                    root.mode = i;
+                    root.changed(i);
+                }
+            }
+            Text {
+                text: label;
+                color: root.mode == i ? #050608 : #ffffff;
+                font-family: "Orbitron";
+                font-size: i == 2 ? 11px : 13px;
+                font-weight: 400;
+                horizontal-alignment: center;
+                vertical-alignment: center;
+            }
+        }
+    }
+}
+
+component MiniToggle inherits Rectangle {
+    in-out property <bool> checked: true;
+    callback toggled(bool);
+
+    width: 50px;
+    height: 26px;
+    border-radius: 13px;
+    border-width: 2px;
+    border-color: #ffffff;
+    background: #050608;
+    property <float> on-alpha: root.checked ? 1 : 0;
+    animate on-alpha { duration: 240ms; easing: ease-out; }
+
+    Rectangle {
+        x: 4px; y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+        border-radius: 9px;
+        clip: true;
+
+        Rectangle {
+            x: 0px; y: 0px;
+            width: parent.width; height: parent.height;
+            opacity: root.on-alpha;
+            background: @linear-gradient(90deg, #14341f 0%, #2f8a4c 55%, #63df90 100%);
+        }
+        Rectangle {
+            x: 0px; y: 0px;
+            width: parent.width; height: parent.height;
+            opacity: 1.0 - root.on-alpha;
+            background: @linear-gradient(90deg, #ff7070 0%, #9a2931 55%, #2c090c 100%);
+        }
+    }
+    Rectangle {
+        x: root.checked ? parent.width - 22px : 4px;
+        y: 4px;
+        width: 18px; height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+        animate x { duration: 260ms; easing: cubic-bezier(0.34, 1.56, 0.64, 1); }
+    }
+    TouchArea {
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+    }
+}
+
+component ParamKnob inherits Rectangle {
+    in property <string> label;
+    in property <string> unit: "%";
+    in-out property <float> value: 50;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    callback changed(float);
+
+    height: 92px;
+    horizontal-stretch: 1;
+    property <float> ratio: min(1.0, max(0.0, (root.value - root.minimum) / max(0.001, root.maximum - root.minimum)));
+    property <float> indicator-angle: -150.0 + 300.0 * root.ratio;
+    property <float> drag-start: 50;
+
+    function tick_angle(i: int) -> float {
+        return -150.0 + i * 15.0;
+    }
+    function tick_major(i: int) -> bool {
+        return i == 0 || i == 5 || i == 10 || i == 15 || i == 20;
+    }
+    function tick_width(i: int) -> length {
+        return root.tick_major(i) ? 2.0px : 1.25px;
+    }
+    function tick_length(i: int) -> length {
+        return root.tick_major(i) ? 5.5px : 3.6px;
+    }
+    function tick_lit(i: int) -> bool {
+        return root.tick_angle(i) <= root.indicator-angle + 0.01;
+    }
+
+    Text {
+        x: 0px; y: 0px;
+        width: parent.width;
+        text: root.label;
+        color: #a5a6ff;
+        font-family: "Orbitron";
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+    // Thin tick arc with a gap from the knob; 0 → current region lights up.
+    for i in 21: Rectangle {
+        property <length> tw: root.tick_width(i);
+        property <length> tl: root.tick_length(i);
+        property <bool> lit: root.tick_lit(i);
+
+        x: root.width / 2 - self.tw / 2;
+        y: 46px - 25.5px - self.tl;
+        width: self.tw;
+        height: self.tl;
+        border-radius: self.tw / 2;
+        background: self.lit ? #9ea0ff : #5c5e66;
+        drop-shadow-blur: 5px;
+        drop-shadow-color: #4b6bff.with-alpha(self.lit ? 0.85 : 0.0);
+        drop-shadow-spread: 1px;
+        drop-shadow-offset-x: 0px;
+        drop-shadow-offset-y: 0px;
+        transform-origin: { x: self.tw / 2, y: 46px - self.y };
+        transform-rotation: root.tick_angle(i) * 1deg;
+    }
+    // Knob body
+    Rectangle {
+        x: (parent.width - 44px) / 2;
+        y: 24px;
+        width: 44px; height: 44px;
+        border-radius: 22px;
+        background: #1c1d21;
+        border-width: 1px;
+        border-color: #ffffff14;
+    }
+    // Value indicator dot
+    Rectangle {
+        x: parent.width / 2 + 14px * sin(root.indicator-angle * 1deg) - 4px;
+        y: 46px - 14px * cos(root.indicator-angle * 1deg) - 4px;
+        width: 8px; height: 8px;
+        border-radius: 4px;
+        background: #2f6bff;
+    }
+    knob-touch := TouchArea {
+        x: (parent.width - 68px) / 2;
+        y: 12px;
+        width: 68px; height: 68px;
+
+        pointer-event(event) => {
+            if (event.button == PointerEventButton.left && event.kind == PointerEventKind.down) {
+                root.drag-start = root.value;
+            }
+        }
+        moved => {
+            if (self.pressed) {
+                let dy = (self.pressed-y - self.mouse-y) / 1px;
+                let span = root.maximum - root.minimum;
+                root.value = min(root.maximum, max(root.minimum, root.drag-start + dy * span / 140.0));
+                root.changed(root.value);
+            }
+        }
+    }
+    Text {
+        x: 0px; y: 74px;
+        width: parent.width;
+        text: round(root.value) + root.unit;
+        color: #a5a6ff;
+        font-family: "Orbitron";
+        font-size: 12px;
+        horizontal-alignment: center;
+    }
+}
+
+component EffectCard inherits Rectangle {
+    in property <string> title;
+    in property <string> tag;
+    in-out property <bool> enabled: true;
+    callback toggled(bool);
+    callback removed();
+
+    height: 142px;
+    horizontal-stretch: 1;
+    border-radius: 12px;
+    border-width: 1px;
+    border-color: #d5dae2;
+    background: #0a0a0b;
+
+    VerticalLayout {
+        padding-left: 10px;
+        padding-right: 10px;
+        padding-top: 8px;
+        padding-bottom: 8px;
+        spacing: 6px;
+
+        HorizontalLayout {
+            height: 28px;
+            spacing: 6px;
+            Text {
+                text: root.title;
+                color: #ffffff;
+                font-family: "Orbitron";
+                font-size: 14px;
+                font-weight: 400;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
+            Text {
+                text: root.tag;
+                color: #5a5d66;
+                font-family: "Orbitron";
+                font-size: 9px;
+                vertical-alignment: center;
+            }
+            MiniToggle {
+                checked <=> root.enabled;
+                toggled(on) => { root.toggled(on); }
+            }
+            Rectangle {
+                width: 24px; height: 24px;
+                border-radius: 7px;
+                border-width: 1px;
+                border-color: #ff5c5c55;
+                background: remove-fx.has-hover ? #ff4d4d45 : #ff4d4d20;
+
+                Text {
+                    text: "X";
+                    color: #ff9b9b;
+                    font-family: "Orbitron";
+                    font-size: 9px;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+                remove-fx := TouchArea {
+                    clicked => { root.removed(); }
+                }
+            }
+        }
+        HorizontalLayout {
+            height: 92px;
+            spacing: 14px;
+            @children
+        }
+    }
+}
+
+component VSlider inherits Rectangle {
+    in property <string> label;
+    in property <float> value: 0;
+    in property <float> minimum: 0;
+    in property <float> maximum: 100;
+    in property <string> suffix: "%";
+    in property <float> tone: 0;
+    callback changed(float);
+
+    width: 34px;
+    height: 158px;
+    property <float> ratio: min(1.0, max(0.0, (root.value - root.minimum) / max(0.001, root.maximum - root.minimum)));
+    property <float> strength: min(1.0, abs(root.tone));
+    property <color> fill-color: root.tone > 0.04
+        ? #3fe07b.with-alpha(0.45 + 0.55 * root.strength)
+        : root.tone < -0.04
+        ? #ff4848.with-alpha(0.45 + 0.55 * root.strength)
+        : #bdb8ac.with-alpha(0.58);
+
+    function set_from_y(py: length) {
+        let r = 1.0 - min(1.0, max(0.0, ((py / 1px) - 13.0) / 84.0));
+        root.changed(root.minimum + r * (root.maximum - root.minimum));
+    }
+
+    Text {
+        x: 0px; y: 0px;
+        width: parent.width;
+        text: root.label;
+        color: #8b93a7;
+        font-family: "Orbitron";
+        font-size: 7px;
+        horizontal-alignment: center;
+    }
+    Text {
+        x: 0px; y: 11px;
+        width: parent.width;
+        text: (root.value > 0 && root.suffix == " dB" ? "+" : "") + round(root.value) + root.suffix;
+        color: root.tone > 0.04 ? #7bf0a8 : root.tone < -0.04 ? #ff7b7b : #e6e2d8;
+        font-family: "Orbitron";
+        font-size: 7px;
+        horizontal-alignment: center;
+    }
+    // Capsule track with bright fill fading dark toward the bottom.
+    Rectangle {
+        x: 6px; y: 30px;
+        width: 22px; height: 106px;
+        border-radius: 11px;
+        border-width: 2px;
+        border-color: #ffffff;
+        background: #050608;
+        clip: true;
+
+        Rectangle {
+            x: 2px;
+            y: 11px + 84px * (1.0 - root.ratio);
+            width: parent.width - 4px;
+            height: max(0px, 7px + 84px * root.ratio);
+            background: @linear-gradient(180deg, root.fill-color 0%, root.fill-color.with-alpha(0.0) 100%);
+        }
+    }
+    Rectangle {
+        x: 8px; y: 32px + 84px * (1.0 - root.ratio);
+        width: 18px; height: 18px;
+        border-radius: 9px;
+        background: #ffffff;
+    }
+    TouchArea {
+        x: 0px; y: 28px;
+        width: parent.width; height: 112px;
+        clicked => { root.set_from_y(self.mouse-y); }
+        moved => {
+            if (self.pressed) {
+                root.set_from_y(self.mouse-y);
+            }
+        }
+    }
+}
+
+component NoiseFeature inherits Rectangle {
+    in property <string> icon-path;
+    in property <string> label;
+
+    height: 100%;
+    Path {
+        x: (parent.width - 56px) / 2;
+        y: 1px;
+        width: 56px;
+        height: 49px;
+        viewbox-x: 0;
+        viewbox-y: 0;
+        viewbox-width: 64;
+        viewbox-height: 56;
+        commands: root.icon-path;
+        fill: transparent;
+        stroke: #ffffff;
+        stroke-width: 2.4px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    Text {
+        x: 0px; y: 54px;
+        width: parent.width;
+        text: root.label;
+        color: #ffffff;
+        font-family: "Orbitron";
+        font-size: 10px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+component EffectMenuItem inherits Rectangle {
+    in property <string> label;
+    in property <bool> active;
+    callback picked();
+
+    height: 44px;
+    horizontal-stretch: 1;
+    border-radius: 8px;
+    background: root.active ? #303033 : item-touch.has-hover ? #1c1c20 : transparent;
+    clip: true;
+
+    Text {
+        x: 12px; y: 0px;
+        height: parent.height;
+        text: root.label;
+        color: #f2f3f9;
+        font-family: "Orbitron";
+        font-size: 15px;
+        vertical-alignment: center;
+    }
+    if root.active: Text {
+        x: 0px; y: 0px;
+        width: parent.width - 12px;
+        height: parent.height;
+        text: "ON";
+        color: #7bf0a8;
+        font-family: "Orbitron";
+        font-size: 9px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+    }
+    item-touch := TouchArea {
+        clicked => { root.picked(); }
+    }
+}
+
+export component AudioPage inherits Rectangle {
+    in property <bool> active: true;
+    in-out property <[float]> eq-x: [120, 220, 330, 440, 470, 0, 0];
+    in-out property <[float]> eq-y: [80, 90, 100, 110, 120, 0, 0];
+    in-out property <[bool]> eq-clip: [false, false, false, false, false, false, false];
+    in-out property <[float]> eq-spread: [35, 35, 35, 35, 35, 35, 35];
+    in-out property <int> eq-count: 0;
+    in-out property <int> selected: -1;
+    in-out property <int> anc-mode: 0;
+    property <float> anc-info-progress: root.anc-mode == 0 ? 1.0 : 0.0;
+    animate anc-info-progress { duration: 600ms; easing: ease-in-out; }
+    property <float> anc-options-progress: root.anc-mode == 0 ? 0.0 : 1.0;
+    animate anc-options-progress { duration: 650ms; easing: ease-in-out; }
+    property <float> anc-adv-progress: root.anc-mode == 2 ? 1.0 : 0.0;
+    animate anc-adv-progress { duration: 450ms; easing: ease-in-out; }
+    property <float> anc-on-alpha: root.anc-mode == 1 ? 1.0 : 0.0;
+    animate anc-on-alpha { duration: 360ms; easing: ease-out; }
+    property <float> anc-adv-alpha: root.anc-mode == 2 ? 1.0 : 0.0;
+    animate anc-adv-alpha { duration: 360ms; easing: ease-out; }
+    in property <[string]> input-options: ["System default (auto)"];
+    in-out property <int> selected-input: 0;
+    in property <[string]> output-options: ["Null (discard)", "WAV file", "Virtual microphone"];
+    in-out property <int> selected-output: 0;
+    in property <string> visualizer-area: "";
+    callback input-changed(int);
+    callback output-changed(int);
+    callback equalizer-changed();
+    in-out property <bool> mic-menu-open: false;
+    property <float> mic-menu-progress: root.mic-menu-open ? 1.0 : 0.0;
+    animate mic-menu-progress { duration: 260ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    property <float> mic-menu-top: 548.0 - root.scroll-pos;
+    property <float> mic-menu-clamped-top: min(root.fx-viewport-bottom - 160.0, max(13.0, root.mic-menu-top));
+    in-out property <bool> source-menu-open: false;
+    property <float> source-menu-progress: root.source-menu-open ? 1.0 : 0.0;
+    animate source-menu-progress { duration: 260ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    property <float> source-menu-height: min(320.0, max(44.0, root.input-options.length * 40.0 + 8.0));
+    property <float> source-menu-top: 115.0 - root.scroll-pos;
+    property <float> source-menu-clamped-top: min(root.fx-viewport-bottom - root.source-menu-height, max(13.0, root.source-menu-top));
+    in-out property <bool> output-menu-open: false;
+    property <float> output-menu-progress: root.output-menu-open ? 1.0 : 0.0;
+    animate output-menu-progress { duration: 260ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    property <float> output-menu-height: min(320.0, max(44.0, root.output-options.length * 40.0 + 8.0));
+    property <float> output-menu-top: 159.0 - root.scroll-pos;
+    property <float> output-menu-clamped-top: min(root.fx-viewport-bottom - root.output-menu-height, max(13.0, root.output-menu-top));
+    in-out property <bool> anc-captured: false;
+    in-out property <[bool]> effect-active: [false, false, false, false, false, false, false, false, false, false, false, false];
+    property <[string]> effect-options: ["Echo", "Delay", "Slapback", "Reverb", "Chorus", "Autotune", "Pitch Correction", "Vocoder", "Distortion", "Compressor", "De-esser", "Limiter"];
+    in-out property <bool> add-menu-open: false;
+    property <float> add-menu-progress: root.add-menu-open ? 1.0 : 0.0;
+    animate add-menu-progress { duration: 420ms; easing: cubic-bezier(0.16, 1, 0.3, 1); }
+    property <float> fx-header-top: 622.0 - root.scroll-pos;
+    property <float> fx-header-bottom: 668.0 - root.scroll-pos;
+    property <float> fx-viewport-bottom: 13.0 + viewport.height / 1px;
+    property <float> fx-space-above: max(0.0, root.fx-header-top - 8.0 - 13.0);
+    property <float> fx-space-below: max(0.0, root.fx-viewport-bottom - (root.fx-header-bottom + 8.0));
+    property <bool> fx-menu-open-up: root.fx-space-below < 244.0 && root.fx-space-above > root.fx-space-below;
+    property <float> fx-menu-height: max(100.0, min(244.0, root.fx-menu-open-up ? root.fx-space-above : root.fx-space-below));
+    property <float> fx-menu-top-down: root.fx-header-bottom + 8.0;
+    property <float> fx-menu-top-open: max(13.0, root.fx-header-top - 8.0 - root.fx-menu-height);
+    property <int> drag-index: -1;
+    property <bool> drag-moved: false;
+    property <bool> was-selected: false;
+    property <float> sel-gain: root.selected >= 0 && root.selected < root.eq-count ? (119.0 - root.eq-y[root.selected]) / 4.25 : 0.0;
+    property <float> sel-spread: root.selected >= 0 && root.selected < root.eq-count ? root.eq-spread[root.selected] : 35.0;
+
+    // Friction-based kinetic scroll with input acceleration:
+    // wheel input feeds F_scroll, friction decays it until F_total reaches 0.
+    in-out property <float> scroll-pos: 0.0; // inner container position in pixels; spring-stretched at edges
+    property <length> max-scroll: max(0px, content.preferred-height - viewport.height);
+    property <float> scroll-force: 0.0;      // F_scroll, in pixels per tick
+    property <float> max-overscroll: 32.0;   // spring travel limit at top/bottom
+    property <bool> scroll-active: false;
+
+    function scroll_by(dy: length) {
+        let d = -(dy / 1px);
+        // Acceleration: repeated input builds speed; direction reversal resets momentum.
+        let base = d * root.scroll-force < 0.0 ? 0.0 : root.scroll-force;
+        let boost = 0.16 + min(0.42, abs(base) * 0.011);
+        root.scroll-force = min(75.0, max(-75.0, base + d * boost));
+        root.scroll-active = true;
+        scroll-tick.running = true;
+    }
+
+    function remove_point(index: int) {
+        if (index < 0 || index >= root.eq-count) { return; }
+        if (index <= 0 && root.eq-count > 1) {
+            root.eq-x[0] = root.eq-x[1]; root.eq-y[0] = root.eq-y[1];
+            root.eq-clip[0] = root.eq-clip[1]; root.eq-spread[0] = root.eq-spread[1];
+        }
+        if (index <= 1 && root.eq-count > 2) {
+            root.eq-x[1] = root.eq-x[2]; root.eq-y[1] = root.eq-y[2];
+            root.eq-clip[1] = root.eq-clip[2]; root.eq-spread[1] = root.eq-spread[2];
+        }
+        if (index <= 2 && root.eq-count > 3) {
+            root.eq-x[2] = root.eq-x[3]; root.eq-y[2] = root.eq-y[3];
+            root.eq-clip[2] = root.eq-clip[3]; root.eq-spread[2] = root.eq-spread[3];
+        }
+        if (index <= 3 && root.eq-count > 4) {
+            root.eq-x[3] = root.eq-x[4]; root.eq-y[3] = root.eq-y[4];
+            root.eq-clip[3] = root.eq-clip[4]; root.eq-spread[3] = root.eq-spread[4];
+        }
+        if (index <= 4 && root.eq-count > 5) {
+            root.eq-x[4] = root.eq-x[5]; root.eq-y[4] = root.eq-y[5];
+            root.eq-clip[4] = root.eq-clip[5]; root.eq-spread[4] = root.eq-spread[5];
+        }
+        if (index <= 5 && root.eq-count > 6) {
+            root.eq-x[5] = root.eq-x[6]; root.eq-y[5] = root.eq-y[6];
+            root.eq-clip[5] = root.eq-clip[6]; root.eq-spread[5] = root.eq-spread[6];
+        }
+        root.eq-count -= 1;
+        root.selected = -1;
+        root.equalizer-changed();
+    }
+
+    function set_selected_gain(g: float) {
+        let idx = root.selected;
+        if (idx >= 0 && idx < root.eq-count) {
+            let clamped = min(20.0, max(-20.0, g));
+            root.eq-y[idx] = 119.0 - clamped * 4.25;
+            root.equalizer-changed();
+        }
+    }
+
+    function set_selected_spread(s: float) {
+        let idx = root.selected;
+        if (idx >= 0 && idx < root.eq-count) {
+            root.eq-spread[idx] = min(100.0, max(0.0, s));
+            root.equalizer-changed();
+        }
+    }
+
+    // Each non-blue band is a smooth Gaussian bell: Gain = peak height, Spread = base width.
+    // Infinite smooth tails let neighbouring bells blend without flat shelves or kinks.
+    function bell_weight(x: float, xi: float, radius: float) -> float {
+        let t = (x - xi) / max(1.0, radius);
+        return exp(-5.0 * t * t);
+    }
+
+    function base_curve_y(x: float) -> float {
+        let r0 = root.eq-count > 0 && !root.eq-clip[0] ? 18.0 + root.eq-spread[0] * 2.4 : 0.0;
+        let r1 = root.eq-count > 1 && !root.eq-clip[1] ? 18.0 + root.eq-spread[1] * 2.4 : 0.0;
+        let r2 = root.eq-count > 2 && !root.eq-clip[2] ? 18.0 + root.eq-spread[2] * 2.4 : 0.0;
+        let r3 = root.eq-count > 3 && !root.eq-clip[3] ? 18.0 + root.eq-spread[3] * 2.4 : 0.0;
+        let r4 = root.eq-count > 4 && !root.eq-clip[4] ? 18.0 + root.eq-spread[4] * 2.4 : 0.0;
+        let r5 = root.eq-count > 5 && !root.eq-clip[5] ? 18.0 + root.eq-spread[5] * 2.4 : 0.0;
+        let r6 = root.eq-count > 6 && !root.eq-clip[6] ? 18.0 + root.eq-spread[6] * 2.4 : 0.0;
+        let w0 = r0 > 0.0 ? root.bell_weight(x, root.eq-x[0], r0) : 0.0;
+        let w1 = r1 > 0.0 ? root.bell_weight(x, root.eq-x[1], r1) : 0.0;
+        let w2 = r2 > 0.0 ? root.bell_weight(x, root.eq-x[2], r2) : 0.0;
+        let w3 = r3 > 0.0 ? root.bell_weight(x, root.eq-x[3], r3) : 0.0;
+        let w4 = r4 > 0.0 ? root.bell_weight(x, root.eq-x[4], r4) : 0.0;
+        let w5 = r5 > 0.0 ? root.bell_weight(x, root.eq-x[5], r5) : 0.0;
+        let w6 = r6 > 0.0 ? root.bell_weight(x, root.eq-x[6], r6) : 0.0;
+        let dy = w0 * (root.eq-y[0] - 119.0) + w1 * (root.eq-y[1] - 119.0) + w2 * (root.eq-y[2] - 119.0)
+            + w3 * (root.eq-y[3] - 119.0) + w4 * (root.eq-y[4] - 119.0) + w5 * (root.eq-y[5] - 119.0)
+            + w6 * (root.eq-y[6] - 119.0);
+        return min(204.0, max(34.0, 119.0 + dy));
+    }
+
+    // Blue nodes are shelves (right = high shelf, left = low shelf):
+    // flat passband, smooth S transition in log-frequency, then flat shelf plateau.
+    function apply_blue(base: float, i: int, x: float) -> float {
+        if (i >= root.eq-count || !root.eq-clip[i]) { return base; }
+        let xi = root.eq-x[i];
+        let yi = root.eq-y[i];
+        let width = max(36.0, 30.0 + root.eq-spread[i] * 2.0);
+        if (xi >= 300.0) {
+            // High shelf: base on the left, transition, flat plateau at blue gain on the right.
+            if (x >= xi) { return yi; }
+            if (x > xi - width) {
+                let u = (x - (xi - width)) / width;
+                let f = u * u * (3.0 - 2.0 * u);
+                return base + (yi - base) * f;
+            }
+        } else {
+            // Low shelf: flat plateau at blue gain on the left, transition to base on the right.
+            if (x <= xi) { return yi; }
+            if (x < xi + width) {
+                let u = (x - xi) / width;
+                let s = u * u * (3.0 - 2.0 * u);
+                return base + (yi - base) * (1.0 - s);
+            }
+        }
+        return base;
+    }
+
+    function curve_y(x: float) -> float {
+        let y0 = root.base_curve_y(x);
+        let y1 = root.apply_blue(y0, 0, x);
+        let y2 = root.apply_blue(y1, 1, x);
+        let y3 = root.apply_blue(y2, 2, x);
+        let y4 = root.apply_blue(y3, 3, x);
+        let y5 = root.apply_blue(y4, 4, x);
+        let y6 = root.apply_blue(y5, 5, x);
+        return root.apply_blue(y6, 6, x);
+    }
+
+    function find_point(x: length, y: length) -> int {
+        let px = x / 1px + 36.0;
+        let py = y / 1px + 24.0;
+        if (root.eq-count > 0 && abs(px - root.eq-x[0]) < 14.0 && abs(py - root.eq-y[0]) < 14.0) { return 0; }
+        if (root.eq-count > 1 && abs(px - root.eq-x[1]) < 14.0 && abs(py - root.eq-y[1]) < 14.0) { return 1; }
+        if (root.eq-count > 2 && abs(px - root.eq-x[2]) < 14.0 && abs(py - root.eq-y[2]) < 14.0) { return 2; }
+        if (root.eq-count > 3 && abs(px - root.eq-x[3]) < 14.0 && abs(py - root.eq-y[3]) < 14.0) { return 3; }
+        if (root.eq-count > 4 && abs(px - root.eq-x[4]) < 14.0 && abs(py - root.eq-y[4]) < 14.0) { return 4; }
+        if (root.eq-count > 5 && abs(px - root.eq-x[5]) < 14.0 && abs(py - root.eq-y[5]) < 14.0) { return 5; }
+        if (root.eq-count > 6 && abs(px - root.eq-x[6]) < 14.0 && abs(py - root.eq-y[6]) < 14.0) { return 6; }
+        return -1;
+    }
+
+    function add_point(x: length, y: length) -> int {
+        if (root.eq-count >= 7) { return -1; }
+        if (root.find_point(x, y) >= 0) { return -1; }
+        let px = min(535, max(42.0, x / 1px + 36.0));
+        let py = min(204.0, max(34.0, y / 1px + 24.0));
+        let clip = px < 52 || px > 525;
+        let final-y = clip ? 204.0 : py;
+        let idx = root.eq-count == 0 ? 0
+            : px < root.eq-x[0] ? 0
+            : root.eq-count == 1 ? 1
+            : px < root.eq-x[1] ? 1
+            : root.eq-count == 2 ? 2
+            : px < root.eq-x[2] ? 2
+            : root.eq-count == 3 ? 3
+            : px < root.eq-x[3] ? 3
+            : root.eq-count == 4 ? 4
+            : px < root.eq-x[4] ? 4
+            : root.eq-count == 5 ? 5
+            : px < root.eq-x[5] ? 5
+            : 6;
+        if (root.eq-count >= 6 && idx < 6) {
+            root.eq-x[6] = root.eq-x[5];
+            root.eq-y[6] = root.eq-y[5];
+            root.eq-clip[6] = root.eq-clip[5];
+            root.eq-spread[6] = root.eq-spread[5];
+        }
+        if (root.eq-count >= 5 && idx < 5) {
+            root.eq-x[5] = root.eq-x[4];
+            root.eq-y[5] = root.eq-y[4];
+            root.eq-clip[5] = root.eq-clip[4];
+            root.eq-spread[5] = root.eq-spread[4];
+        }
+        if (root.eq-count >= 4 && idx < 4) {
+            root.eq-x[4] = root.eq-x[3];
+            root.eq-y[4] = root.eq-y[3];
+            root.eq-clip[4] = root.eq-clip[3];
+            root.eq-spread[4] = root.eq-spread[3];
+        }
+        if (root.eq-count >= 3 && idx < 3) {
+            root.eq-x[3] = root.eq-x[2];
+            root.eq-y[3] = root.eq-y[2];
+            root.eq-clip[3] = root.eq-clip[2];
+            root.eq-spread[3] = root.eq-spread[2];
+        }
+        if (root.eq-count >= 2 && idx < 2) {
+            root.eq-x[2] = root.eq-x[1];
+            root.eq-y[2] = root.eq-y[1];
+            root.eq-clip[2] = root.eq-clip[1];
+            root.eq-spread[2] = root.eq-spread[1];
+        }
+        if (root.eq-count >= 1 && idx < 1) {
+            root.eq-x[1] = root.eq-x[0];
+            root.eq-y[1] = root.eq-y[0];
+            root.eq-clip[1] = root.eq-clip[0];
+            root.eq-spread[1] = root.eq-spread[0];
+        }
+        root.eq-x[idx] = px;
+        root.eq-y[idx] = final-y;
+        root.eq-clip[idx] = clip;
+        root.eq-spread[idx] = 35.0;
+        root.eq-count += 1;
+        root.equalizer-changed();
+        return idx;
+    }
+
+    function move_point(index: int, x: length, y: length) {
+        if (index < 0 || index >= root.eq-count) { return; }
+        let px = x / 1px + 36.0;
+        let py = min(204.0, max(34.0, y / 1px + 24.0));
+        let lower = index > 0 ? root.eq-x[index - 1] + 8.0 : 42.0;
+        let upper = index < root.eq-count - 1 ? root.eq-x[index + 1] - 8.0 : 535;
+        root.eq-x[index] = min(upper, max(lower, px));
+        root.eq-y[index] = py;
+        root.equalizer-changed();
+    }
+
+    function node_color(i: int) -> color {
+        if (root.eq-clip[i]) {
+            return #6ea8ff;
+        }
+        if (root.eq-y[i] < 117.5) {
+            return #42e08c;
+        }
+        if (root.eq-y[i] > 120.5) {
+            return #ff5c5c;
+        }
+        return #ffffff;
+    }
+
+    scroll-tick := Timer {
+        interval: 16ms;
+        running: false;
+        triggered => {
+            let maxs = root.max-scroll / 1px;
+            let pos0 = root.scroll-pos;
+            let v0 = root.scroll-force;
+            // Friction in the scrollable range; F_spring = -k*x - c*v at the edges.
+            let v1 = pos0 < 0.0
+                ? v0 - 0.08 * pos0 - 0.60 * v0
+                : pos0 > maxs
+                ? v0 - 0.08 * (pos0 - maxs) - 0.60 * v0
+                : v0 * 0.95;
+            let raw-pos = pos0 + v1;
+            let pos1 = min(maxs + root.max-overscroll, max(-root.max-overscroll, raw-pos));
+            // If the spring travel limit is hit while still pushing outward, absorb that velocity.
+            let v2 = ((pos1 <= -root.max-overscroll && v1 < 0.0) || (pos1 >= maxs + root.max-overscroll && v1 > 0.0))
+                ? 0.0 : v1;
+            root.scroll-pos = pos1;
+            root.scroll-force = v2;
+            if (abs(v2) < 0.06 && pos1 >= -0.08 && pos1 <= maxs + 0.08) {
+                root.scroll-pos = min(maxs, max(0.0, pos1));
+                root.scroll-force = 0.0;
+                root.scroll-active = false;
+                self.running = false;
+            }
+        }
+    }
+
+    Rectangle {
+        x: 4px; y: 13px;
+        width: parent.width - 8px;
+        height: parent.height - 30px;
+        clip: true;
+
+        viewport := TouchArea {
+            x: 0px; y: 0px;
+            width: parent.width;
+            height: parent.height;
+            scroll-event(event) => {
+                if (event.delta-y != 0) {
+                    root.scroll_by(event.delta-y);
+                    return accept;
+                }
+                reject
+            }
+
+            content := VerticalLayout {
+            x: 24px;
+            y: -root.scroll-pos * 1px;
+            width: parent.width - 48px;
+            padding-top: 17px;
+            padding-bottom: 15px;
+            spacing: 10px;
+            alignment: start;
+
+            // ---- Input from phone ----
+            Rectangle {
+                height: 150px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #5a5d66;
+                background: #0a0a0b;
+
+                Rectangle {
+                    x: 12px; y: 16px;
+                    width: 28px; height: 28px;
+                    border-radius: 14px;
+                    border-width: 1px;
+                    border-color: #ffffff;
+                    Text {
+                        text: "MIC";
+                        color: #ffffff;
+                        font-family: "Orbitron";
+                        font-size: 8px;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                }
+                Text {
+                    x: 50px; y: 10px;
+                    text: "Phone microphone";
+                    color: #ffffff;
+                    font-family: "Orbitron";
+                    font-size: 15px;
+                }
+                Text {
+                    x: 50px; y: 32px;
+                    text: "48 kHz · mono · PCM 16-bit · available on this phone";
+                    color: #8b93a7;
+                    font-family: "Orbitron";
+                    font-size: 9px;
+                }
+                Rectangle {
+                    x: parent.width - 66px; y: 26px;
+                    width: 8px; height: 8px;
+                    border-radius: 4px;
+                    background: #3ddc97;
+                }
+                Text {
+                    x: parent.width - 54px; y: 20px;
+                    width: 42px; height: 20px;
+                    text: "LIVE";
+                    color: #3ddc97;
+                    font-family: "Orbitron";
+                    font-size: 10px;
+                    vertical-alignment: center;
+                }
+                Text {
+                    x: 50px; y: 58px;
+                    height: 34px;
+                    text: "Microphone source";
+                    color: #8b93a7;
+                    font-family: "Orbitron";
+                    font-size: 9px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    x: parent.width - 16px - self.width; y: 58px;
+                    width: 252px; height: 34px;
+                    border-radius: 10px;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    background: source-pill-touch.has-hover ? #1c1c20 : #141416;
+
+                    Text {
+                        x: 12px; y: 0px;
+                        width: parent.width - 46px;
+                        height: parent.height;
+                        text: root.selected-input >= 0 && root.selected-input < root.input-options.length
+                            ? root.input-options[root.selected-input] : "";
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        x: parent.width - 34px; y: 0px;
+                        width: 34px; height: parent.height;
+                        background: #ffffff;
+                        border-top-right-radius: 8px;
+                        border-bottom-right-radius: 8px;
+                    }
+                    source-pill-touch := TouchArea {
+                        clicked => {
+                            root.source-menu-open = !root.source-menu-open;
+                            root.output-menu-open = false;
+                            if (root.source-menu-open) {
+                                root.mic-menu-open = false;
+                            }
+                        }
+                    }
+                }
+                Text {
+                    x: 50px; y: 102px;
+                    height: 34px;
+                    text: "Audio output";
+                    color: #8b93a7;
+                    font-family: "Orbitron";
+                    font-size: 9px;
+                    vertical-alignment: center;
+                }
+                Rectangle {
+                    x: parent.width - 16px - self.width; y: 102px;
+                    width: 252px; height: 34px;
+                    border-radius: 10px;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    background: output-pill-touch.has-hover ? #1c1c20 : #141416;
+
+                    Text {
+                        x: 12px; y: 0px;
+                        width: parent.width - 46px;
+                        height: parent.height;
+                        text: root.selected-output >= 0 && root.selected-output < root.output-options.length
+                            ? root.output-options[root.selected-output] : "";
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 10px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                    Rectangle {
+                        x: parent.width - 34px; y: 0px;
+                        width: 34px; height: parent.height;
+                        background: #ffffff;
+                        border-top-right-radius: 8px;
+                        border-bottom-right-radius: 8px;
+                    }
+                    output-pill-touch := TouchArea {
+                        clicked => {
+                            root.output-menu-open = !root.output-menu-open;
+                            root.source-menu-open = false;
+                            if (root.output-menu-open) {
+                                root.mic-menu-open = false;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- Graph equalizer ----
+            HorizontalLayout {
+                height: 22px;
+                spacing: 8px;
+                Text {
+                    text: "Graph Equalizer";
+                    color: #ffffff;
+                    font-family: "Orbitron";
+                    font-size: 15px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Text {
+                    text: "double-click add node · click selects · drag x/y";
+                    color: #5a5d66;
+                    font-family: "Orbitron";
+                    font-size: 9px;
+                    vertical-alignment: center;
+                }
+            }
+            Rectangle {
+                height: 228px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #3a3d45;
+                background: #0e0f12;
+                clip: true;
+
+                    // Live spectrum region: a single smooth filled area with no outline.
+                    Path {
+                        x: 0px; y: 0px;
+                        width: parent.width; height: 228px;
+                        viewbox-width: 647.413; viewbox-height: 228;
+                        fit: fill;
+                        commands: root.visualizer-area;
+                        fill: @linear-gradient(180deg, #2f6b59cc 0%, #163b3277 55%, #091b1900 100%);
+                        stroke: transparent;
+                    }
+
+                    Rectangle { x: 65.6px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 86.7px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 116.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 127.6px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 137.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 146.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 183.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 234.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 255.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 284.6px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 295.9px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 305.7px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 314.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 351.6px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 402.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 423.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 453.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 464.3px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 474.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 482.6px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 520.0px; y: 24px; width: 1px; height: 190px; background: #1c2027; }
+                    Rectangle { x: 36.0px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 103.0px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 153.7px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 204.3px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 271.3px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 322.0px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 372.7px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 439.7px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 490.3px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 541.0px; y: 24px; width: 1px; height: 190px; background: #313640; }
+                    Rectangle { x: 36px; y: 34.0px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 76.5px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 93.5px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 106.25px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 119.0px; width: 505px; height: 1px; background: #3d424d; }
+                    Rectangle { x: 36px; y: 131.75px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 144.5px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 161.5px; width: 505px; height: 1px; background: #292d35; }
+                    Rectangle { x: 36px; y: 204.0px; width: 505px; height: 1px; background: #292d35; }
+
+                    Text { x: 21.0px; y: 8px; width: 30px; text: "20"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 88.0px; y: 8px; width: 30px; text: "50"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 138.7px; y: 8px; width: 30px; text: "100"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 189.3px; y: 8px; width: 30px; text: "200"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 256.3px; y: 8px; width: 30px; text: "500"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 307.0px; y: 8px; width: 30px; text: "1k"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 357.7px; y: 8px; width: 30px; text: "2k"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 424.7px; y: 8px; width: 30px; text: "5k"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 475.3px; y: 8px; width: 30px; text: "10k"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+                    Text { x: 526.0px; y: 8px; width: 30px; text: "20k"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: center; }
+
+                    Text { x: 545px; y: 29.0px; width: 22px; text: "+20"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 71.5px; width: 22px; text: "+10"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 88.5px; width: 22px; text: "+6"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 101.25px; width: 22px; text: "+3"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 114.0px; width: 22px; text: "0"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 126.75px; width: 22px; text: "-3"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 139.5px; width: 22px; text: "-6"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 156.5px; width: 22px; text: "-10"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+                    Text { x: 545px; y: 199.0px; width: 22px; text: "-20"; color: #9aa0a8; font-family: "Monospace"; font-size: 7px; horizontal-alignment: right; }
+
+                    // sampled equalizer response fill (green above 0 dB, red below)
+                    Path {
+                        x: 0px; y: 0px;
+                        width: parent.width; height: 228px;
+                        viewbox-width: 647.413; viewbox-height: 228;
+                        stroke: transparent;
+                        fill: @linear-gradient(180deg, #2fe08c99 0%, #2fe08c00 52.19%, #ff4d4d00 52.19%, #ff4d4d99 100%);
+                        MoveTo { x: 36; y: 119; }
+                        LineTo { x: 36; y: root.curve_y(36.0); }
+                        LineTo { x: 41.0; y: root.curve_y(41.0); }
+                        LineTo { x: 46.0; y: root.curve_y(46.0); }
+                        LineTo { x: 51.0; y: root.curve_y(51.0); }
+                        LineTo { x: 56.0; y: root.curve_y(56.0); }
+                        LineTo { x: 61.0; y: root.curve_y(61.0); }
+                        LineTo { x: 66.0; y: root.curve_y(66.0); }
+                        LineTo { x: 71.0; y: root.curve_y(71.0); }
+                        LineTo { x: 76.0; y: root.curve_y(76.0); }
+                        LineTo { x: 81.0; y: root.curve_y(81.0); }
+                        LineTo { x: 86.0; y: root.curve_y(86.0); }
+                        LineTo { x: 91.0; y: root.curve_y(91.0); }
+                        LineTo { x: 96.0; y: root.curve_y(96.0); }
+                        LineTo { x: 101.0; y: root.curve_y(101.0); }
+                        LineTo { x: 106.0; y: root.curve_y(106.0); }
+                        LineTo { x: 111.0; y: root.curve_y(111.0); }
+                        LineTo { x: 116.0; y: root.curve_y(116.0); }
+                        LineTo { x: 121.0; y: root.curve_y(121.0); }
+                        LineTo { x: 126.0; y: root.curve_y(126.0); }
+                        LineTo { x: 131.0; y: root.curve_y(131.0); }
+                        LineTo { x: 136.0; y: root.curve_y(136.0); }
+                        LineTo { x: 141.0; y: root.curve_y(141.0); }
+                        LineTo { x: 146.0; y: root.curve_y(146.0); }
+                        LineTo { x: 151.0; y: root.curve_y(151.0); }
+                        LineTo { x: 156.0; y: root.curve_y(156.0); }
+                        LineTo { x: 161.0; y: root.curve_y(161.0); }
+                        LineTo { x: 166.0; y: root.curve_y(166.0); }
+                        LineTo { x: 171.0; y: root.curve_y(171.0); }
+                        LineTo { x: 176.0; y: root.curve_y(176.0); }
+                        LineTo { x: 181.0; y: root.curve_y(181.0); }
+                        LineTo { x: 186.0; y: root.curve_y(186.0); }
+                        LineTo { x: 191.0; y: root.curve_y(191.0); }
+                        LineTo { x: 196.0; y: root.curve_y(196.0); }
+                        LineTo { x: 201.0; y: root.curve_y(201.0); }
+                        LineTo { x: 206.0; y: root.curve_y(206.0); }
+                        LineTo { x: 211.0; y: root.curve_y(211.0); }
+                        LineTo { x: 216.0; y: root.curve_y(216.0); }
+                        LineTo { x: 221.0; y: root.curve_y(221.0); }
+                        LineTo { x: 226.0; y: root.curve_y(226.0); }
+                        LineTo { x: 231.0; y: root.curve_y(231.0); }
+                        LineTo { x: 236.0; y: root.curve_y(236.0); }
+                        LineTo { x: 241.0; y: root.curve_y(241.0); }
+                        LineTo { x: 246.0; y: root.curve_y(246.0); }
+                        LineTo { x: 251.0; y: root.curve_y(251.0); }
+                        LineTo { x: 256.0; y: root.curve_y(256.0); }
+                        LineTo { x: 261.0; y: root.curve_y(261.0); }
+                        LineTo { x: 266.0; y: root.curve_y(266.0); }
+                        LineTo { x: 271.0; y: root.curve_y(271.0); }
+                        LineTo { x: 276.0; y: root.curve_y(276.0); }
+                        LineTo { x: 281.0; y: root.curve_y(281.0); }
+                        LineTo { x: 286.0; y: root.curve_y(286.0); }
+                        LineTo { x: 291.0; y: root.curve_y(291.0); }
+                        LineTo { x: 296.0; y: root.curve_y(296.0); }
+                        LineTo { x: 301.0; y: root.curve_y(301.0); }
+                        LineTo { x: 306.0; y: root.curve_y(306.0); }
+                        LineTo { x: 311.0; y: root.curve_y(311.0); }
+                        LineTo { x: 316.0; y: root.curve_y(316.0); }
+                        LineTo { x: 321.0; y: root.curve_y(321.0); }
+                        LineTo { x: 326.0; y: root.curve_y(326.0); }
+                        LineTo { x: 331.0; y: root.curve_y(331.0); }
+                        LineTo { x: 336.0; y: root.curve_y(336.0); }
+                        LineTo { x: 341.0; y: root.curve_y(341.0); }
+                        LineTo { x: 346.0; y: root.curve_y(346.0); }
+                        LineTo { x: 351.0; y: root.curve_y(351.0); }
+                        LineTo { x: 356.0; y: root.curve_y(356.0); }
+                        LineTo { x: 361.0; y: root.curve_y(361.0); }
+                        LineTo { x: 366.0; y: root.curve_y(366.0); }
+                        LineTo { x: 371.0; y: root.curve_y(371.0); }
+                        LineTo { x: 376.0; y: root.curve_y(376.0); }
+                        LineTo { x: 381.0; y: root.curve_y(381.0); }
+                        LineTo { x: 386.0; y: root.curve_y(386.0); }
+                        LineTo { x: 391.0; y: root.curve_y(391.0); }
+                        LineTo { x: 396.0; y: root.curve_y(396.0); }
+                        LineTo { x: 401.0; y: root.curve_y(401.0); }
+                        LineTo { x: 406.0; y: root.curve_y(406.0); }
+                        LineTo { x: 411.0; y: root.curve_y(411.0); }
+                        LineTo { x: 416.0; y: root.curve_y(416.0); }
+                        LineTo { x: 421.0; y: root.curve_y(421.0); }
+                        LineTo { x: 426.0; y: root.curve_y(426.0); }
+                        LineTo { x: 431.0; y: root.curve_y(431.0); }
+                        LineTo { x: 436.0; y: root.curve_y(436.0); }
+                        LineTo { x: 441.0; y: root.curve_y(441.0); }
+                        LineTo { x: 446.0; y: root.curve_y(446.0); }
+                        LineTo { x: 451.0; y: root.curve_y(451.0); }
+                        LineTo { x: 456.0; y: root.curve_y(456.0); }
+                        LineTo { x: 461.0; y: root.curve_y(461.0); }
+                        LineTo { x: 466.0; y: root.curve_y(466.0); }
+                        LineTo { x: 471.0; y: root.curve_y(471.0); }
+                        LineTo { x: 476.0; y: root.curve_y(476.0); }
+                        LineTo { x: 481.0; y: root.curve_y(481.0); }
+                        LineTo { x: 486.0; y: root.curve_y(486.0); }
+                        LineTo { x: 491.0; y: root.curve_y(491.0); }
+                        LineTo { x: 496.0; y: root.curve_y(496.0); }
+                        LineTo { x: 501.0; y: root.curve_y(501.0); }
+                        LineTo { x: 506.0; y: root.curve_y(506.0); }
+                        LineTo { x: 511.0; y: root.curve_y(511.0); }
+                        LineTo { x: 516.0; y: root.curve_y(516.0); }
+                        LineTo { x: 521.0; y: root.curve_y(521.0); }
+                        LineTo { x: 526.0; y: root.curve_y(526.0); }
+                        LineTo { x: 531.0; y: root.curve_y(531.0); }
+                        LineTo { x: 536.0; y: root.curve_y(536.0); }
+                        LineTo { x: 541.0; y: root.curve_y(541.0); }
+                        LineTo { x: 541; y: 119; }
+                        Close {}
+                    }
+                    // continuous sampled white equalizer response curve (always visible)
+                    Path {
+                        x: 0px; y: 0px;
+                        width: parent.width; height: 228px;
+                        viewbox-width: 647.413; viewbox-height: 228;
+                        fill: transparent;
+                        stroke: #ffffff;
+                        stroke-width: 2.5px;
+                        stroke-line-cap: round;
+                        stroke-line-join: round;
+                        MoveTo { x: 36; y: root.curve_y(36.0); }
+                        LineTo { x: 36.0; y: root.curve_y(36.0); }
+                        LineTo { x: 41.0; y: root.curve_y(41.0); }
+                        LineTo { x: 46.0; y: root.curve_y(46.0); }
+                        LineTo { x: 51.0; y: root.curve_y(51.0); }
+                        LineTo { x: 56.0; y: root.curve_y(56.0); }
+                        LineTo { x: 61.0; y: root.curve_y(61.0); }
+                        LineTo { x: 66.0; y: root.curve_y(66.0); }
+                        LineTo { x: 71.0; y: root.curve_y(71.0); }
+                        LineTo { x: 76.0; y: root.curve_y(76.0); }
+                        LineTo { x: 81.0; y: root.curve_y(81.0); }
+                        LineTo { x: 86.0; y: root.curve_y(86.0); }
+                        LineTo { x: 91.0; y: root.curve_y(91.0); }
+                        LineTo { x: 96.0; y: root.curve_y(96.0); }
+                        LineTo { x: 101.0; y: root.curve_y(101.0); }
+                        LineTo { x: 106.0; y: root.curve_y(106.0); }
+                        LineTo { x: 111.0; y: root.curve_y(111.0); }
+                        LineTo { x: 116.0; y: root.curve_y(116.0); }
+                        LineTo { x: 121.0; y: root.curve_y(121.0); }
+                        LineTo { x: 126.0; y: root.curve_y(126.0); }
+                        LineTo { x: 131.0; y: root.curve_y(131.0); }
+                        LineTo { x: 136.0; y: root.curve_y(136.0); }
+                        LineTo { x: 141.0; y: root.curve_y(141.0); }
+                        LineTo { x: 146.0; y: root.curve_y(146.0); }
+                        LineTo { x: 151.0; y: root.curve_y(151.0); }
+                        LineTo { x: 156.0; y: root.curve_y(156.0); }
+                        LineTo { x: 161.0; y: root.curve_y(161.0); }
+                        LineTo { x: 166.0; y: root.curve_y(166.0); }
+                        LineTo { x: 171.0; y: root.curve_y(171.0); }
+                        LineTo { x: 176.0; y: root.curve_y(176.0); }
+                        LineTo { x: 181.0; y: root.curve_y(181.0); }
+                        LineTo { x: 186.0; y: root.curve_y(186.0); }
+                        LineTo { x: 191.0; y: root.curve_y(191.0); }
+                        LineTo { x: 196.0; y: root.curve_y(196.0); }
+                        LineTo { x: 201.0; y: root.curve_y(201.0); }
+                        LineTo { x: 206.0; y: root.curve_y(206.0); }
+                        LineTo { x: 211.0; y: root.curve_y(211.0); }
+                        LineTo { x: 216.0; y: root.curve_y(216.0); }
+                        LineTo { x: 221.0; y: root.curve_y(221.0); }
+                        LineTo { x: 226.0; y: root.curve_y(226.0); }
+                        LineTo { x: 231.0; y: root.curve_y(231.0); }
+                        LineTo { x: 236.0; y: root.curve_y(236.0); }
+                        LineTo { x: 241.0; y: root.curve_y(241.0); }
+                        LineTo { x: 246.0; y: root.curve_y(246.0); }
+                        LineTo { x: 251.0; y: root.curve_y(251.0); }
+                        LineTo { x: 256.0; y: root.curve_y(256.0); }
+                        LineTo { x: 261.0; y: root.curve_y(261.0); }
+                        LineTo { x: 266.0; y: root.curve_y(266.0); }
+                        LineTo { x: 271.0; y: root.curve_y(271.0); }
+                        LineTo { x: 276.0; y: root.curve_y(276.0); }
+                        LineTo { x: 281.0; y: root.curve_y(281.0); }
+                        LineTo { x: 286.0; y: root.curve_y(286.0); }
+                        LineTo { x: 291.0; y: root.curve_y(291.0); }
+                        LineTo { x: 296.0; y: root.curve_y(296.0); }
+                        LineTo { x: 301.0; y: root.curve_y(301.0); }
+                        LineTo { x: 306.0; y: root.curve_y(306.0); }
+                        LineTo { x: 311.0; y: root.curve_y(311.0); }
+                        LineTo { x: 316.0; y: root.curve_y(316.0); }
+                        LineTo { x: 321.0; y: root.curve_y(321.0); }
+                        LineTo { x: 326.0; y: root.curve_y(326.0); }
+                        LineTo { x: 331.0; y: root.curve_y(331.0); }
+                        LineTo { x: 336.0; y: root.curve_y(336.0); }
+                        LineTo { x: 341.0; y: root.curve_y(341.0); }
+                        LineTo { x: 346.0; y: root.curve_y(346.0); }
+                        LineTo { x: 351.0; y: root.curve_y(351.0); }
+                        LineTo { x: 356.0; y: root.curve_y(356.0); }
+                        LineTo { x: 361.0; y: root.curve_y(361.0); }
+                        LineTo { x: 366.0; y: root.curve_y(366.0); }
+                        LineTo { x: 371.0; y: root.curve_y(371.0); }
+                        LineTo { x: 376.0; y: root.curve_y(376.0); }
+                        LineTo { x: 381.0; y: root.curve_y(381.0); }
+                        LineTo { x: 386.0; y: root.curve_y(386.0); }
+                        LineTo { x: 391.0; y: root.curve_y(391.0); }
+                        LineTo { x: 396.0; y: root.curve_y(396.0); }
+                        LineTo { x: 401.0; y: root.curve_y(401.0); }
+                        LineTo { x: 406.0; y: root.curve_y(406.0); }
+                        LineTo { x: 411.0; y: root.curve_y(411.0); }
+                        LineTo { x: 416.0; y: root.curve_y(416.0); }
+                        LineTo { x: 421.0; y: root.curve_y(421.0); }
+                        LineTo { x: 426.0; y: root.curve_y(426.0); }
+                        LineTo { x: 431.0; y: root.curve_y(431.0); }
+                        LineTo { x: 436.0; y: root.curve_y(436.0); }
+                        LineTo { x: 441.0; y: root.curve_y(441.0); }
+                        LineTo { x: 446.0; y: root.curve_y(446.0); }
+                        LineTo { x: 451.0; y: root.curve_y(451.0); }
+                        LineTo { x: 456.0; y: root.curve_y(456.0); }
+                        LineTo { x: 461.0; y: root.curve_y(461.0); }
+                        LineTo { x: 466.0; y: root.curve_y(466.0); }
+                        LineTo { x: 471.0; y: root.curve_y(471.0); }
+                        LineTo { x: 476.0; y: root.curve_y(476.0); }
+                        LineTo { x: 481.0; y: root.curve_y(481.0); }
+                        LineTo { x: 486.0; y: root.curve_y(486.0); }
+                        LineTo { x: 491.0; y: root.curve_y(491.0); }
+                        LineTo { x: 496.0; y: root.curve_y(496.0); }
+                        LineTo { x: 501.0; y: root.curve_y(501.0); }
+                        LineTo { x: 506.0; y: root.curve_y(506.0); }
+                        LineTo { x: 511.0; y: root.curve_y(511.0); }
+                        LineTo { x: 516.0; y: root.curve_y(516.0); }
+                        LineTo { x: 521.0; y: root.curve_y(521.0); }
+                        LineTo { x: 526.0; y: root.curve_y(526.0); }
+                        LineTo { x: 531.0; y: root.curve_y(531.0); }
+                        LineTo { x: 536.0; y: root.curve_y(536.0); }
+                        LineTo { x: 541.0; y: root.curve_y(541.0); }
+                    }
+
+                    // graph interaction: drag point, click to select, double-click to add
+                    TouchArea {
+                        x: 36px; y: 24px;
+                        width: 505px; height: 190px;
+                        pointer-event(event) => {
+                            if (event.button == PointerEventButton.left) {
+                                if (event.kind == PointerEventKind.down) {
+                                    let idx = root.find_point(self.mouse-x, self.mouse-y);
+                                    root.drag-index = idx;
+                                    root.drag-moved = false;
+                                    if (idx >= 0) {
+                                        root.was-selected = root.selected == idx;
+                                        root.selected = idx;
+                                    } else {
+                                        root.was-selected = false;
+                                    }
+                                } else if (event.kind == PointerEventKind.up) {
+                                    root.drag-index = -1;
+                                }
+                            }
+                        }
+                        moved => {
+                            if (self.pressed && root.drag-index >= 0) {
+                                if (abs(self.mouse-x / 1px - root.eq-x[root.drag-index]) > 3.0 ||
+                                    abs(self.mouse-y / 1px + 24.0 - root.eq-y[root.drag-index]) > 3.0) {
+                                    root.drag-moved = true;
+                                }
+                                if (root.drag-moved) {
+                                    root.move_point(root.drag-index, self.mouse-x, self.mouse-y);
+                                }
+                            }
+                        }
+                        clicked => {
+                            if (!root.drag-moved) {
+                                let idx = root.find_point(self.mouse-x, self.mouse-y);
+                                if (idx >= 0) {
+                                    if (root.was-selected) { root.selected = -1; }
+                                } else {
+                                    root.selected = -1;
+                                }
+                            }
+                        }
+                        double-clicked => {
+                            let added = root.add_point(self.mouse-x, self.mouse-y);
+                            if (added >= 0) { root.selected = added; }
+                        }
+                    }
+
+                    if root.eq-count > 0: Rectangle {
+                        x: root.eq-x[0] * 1px - 11px;
+                        y: root.eq-y[0] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 0 ? #ffffff : transparent;
+                        background: root.node_color(0).with-alpha(root.selected == 0 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 0: Rectangle {
+                        x: root.eq-x[0] * 1px - 5px;
+                        y: root.eq-y[0] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(0);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 1: Rectangle {
+                        x: root.eq-x[1] * 1px - 11px;
+                        y: root.eq-y[1] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 1 ? #ffffff : transparent;
+                        background: root.node_color(1).with-alpha(root.selected == 1 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 1: Rectangle {
+                        x: root.eq-x[1] * 1px - 5px;
+                        y: root.eq-y[1] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(1);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 2: Rectangle {
+                        x: root.eq-x[2] * 1px - 11px;
+                        y: root.eq-y[2] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 2 ? #ffffff : transparent;
+                        background: root.node_color(2).with-alpha(root.selected == 2 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 2: Rectangle {
+                        x: root.eq-x[2] * 1px - 5px;
+                        y: root.eq-y[2] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(2);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 3: Rectangle {
+                        x: root.eq-x[3] * 1px - 11px;
+                        y: root.eq-y[3] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 3 ? #ffffff : transparent;
+                        background: root.node_color(3).with-alpha(root.selected == 3 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 3: Rectangle {
+                        x: root.eq-x[3] * 1px - 5px;
+                        y: root.eq-y[3] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(3);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 4: Rectangle {
+                        x: root.eq-x[4] * 1px - 11px;
+                        y: root.eq-y[4] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 4 ? #ffffff : transparent;
+                        background: root.node_color(4).with-alpha(root.selected == 4 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 4: Rectangle {
+                        x: root.eq-x[4] * 1px - 5px;
+                        y: root.eq-y[4] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(4);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 5: Rectangle {
+                        x: root.eq-x[5] * 1px - 11px;
+                        y: root.eq-y[5] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 5 ? #ffffff : transparent;
+                        background: root.node_color(5).with-alpha(root.selected == 5 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 5: Rectangle {
+                        x: root.eq-x[5] * 1px - 5px;
+                        y: root.eq-y[5] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(5);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+                    if root.eq-count > 6: Rectangle {
+                        x: root.eq-x[6] * 1px - 11px;
+                        y: root.eq-y[6] * 1px - 11px;
+                        width: 22px; height: 22px;
+                        border-radius: 11px;
+                        border-width: 1px;
+                        border-color: root.selected == 6 ? #ffffff : transparent;
+                        background: root.node_color(6).with-alpha(root.selected == 6 ? 0.30 : 0.20);
+                    }
+                    if root.eq-count > 6: Rectangle {
+                        x: root.eq-x[6] * 1px - 5px;
+                        y: root.eq-y[6] * 1px - 5px;
+                        width: 10px; height: 10px;
+                        border-radius: 5px;
+                        background: root.node_color(6);
+                        border-width: 1px;
+                        border-color: #ffffffcc;
+                    }
+
+                    // Gain + Spread vertical sliders appear beside the graph for the selected node.
+                    if root.selected >= 0 && root.selected < root.eq-count: HorizontalLayout {
+                        x: 568px; y: 16px;
+                        width: 74px; height: 158px;
+                        spacing: 6px;
+                        VSlider {
+                            label: "GAIN";
+                            value: root.sel-gain;
+                            minimum: -20; maximum: 20;
+                            suffix: " dB";
+                            tone: root.sel-gain / 20.0;
+                            changed(v) => { root.set_selected_gain(v); }
+                        }
+                        VSlider {
+                            label: "SPREAD";
+                            value: root.sel-spread;
+                            minimum: 0; maximum: 100;
+                            suffix: "%";
+                            tone: 0.0;
+                            changed(v) => { root.set_selected_spread(v); }
+                        }
+                    }
+                    if root.selected >= 0 && root.selected < root.eq-count: remove-btn := Rectangle {
+                        x: 568px; y: 181px;
+                        width: 74px; height: 26px;
+                        border-radius: 8px;
+                        border-width: 1px;
+                        border-color: #ff5c5c55;
+                        background: remove-touch.has-hover ? #ff4d4d40 : #ff4d4d22;
+
+                        Text {
+                            text: "REMOVE";
+                            color: #ff9b9b;
+                            font-family: "Orbitron";
+                            font-size: 8px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                        remove-touch := TouchArea {
+                            clicked => { root.remove_point(root.selected); }
+                        }
+                    }
+            }
+
+            // ---- Noise cancellation modes ----
+            Rectangle {
+                height: 46px + root.anc-info-progress * 100px
+                    + root.anc-options-progress * (104px + root.anc-adv-progress * 46px) + 8px;
+                border-radius: 12px;
+                border-width: 1px;
+                border-color: #d5dae2;
+                background: #0a0a0b;
+
+                Text {
+                    x: 16px; y: 10px;
+                    height: 28px;
+                    text: "Noise Cancellation";
+                    color: #ffffff;
+                    font-family: "Orbitron";
+                    font-size: 16px;
+                    vertical-alignment: center;
+                }
+                NoiseModeSwitch {
+                    x: parent.width - self.width - 12px;
+                    y: 7px;
+                    mode <=> root.anc-mode;
+                }
+
+                // Infographic collapses smoothly when ON / ADVANCE is selected.
+                Rectangle {
+                    x: 0px; y: 46px;
+                    width: parent.width;
+                    height: root.anc-info-progress * 100px;
+                    opacity: root.anc-info-progress;
+                    clip: true;
+
+                    // Vertical separators between the four modes.
+                    Rectangle { x: parent.width * 0.25; y: 0px; width: 1px; height: 88px; background: #7e838d; }
+                    Rectangle { x: parent.width * 0.50; y: 0px; width: 1px; height: 88px; background: #7e838d; }
+                    Rectangle { x: parent.width * 0.75; y: 0px; width: 1px; height: 88px; background: #7e838d; }
+
+                    HorizontalLayout {
+                        x: 0px; y: 2px;
+                        width: parent.width;
+                        height: 88px;
+                        spacing: 0px;
+
+                    NoiseFeature {
+                        label: "Dual Mic";
+                        icon-path: "M32 4 C36.4 4 40 7.6 40 12 L40 22 C40 26.4 36.4 30 32 30 C27.6 30 24 26.4 24 22 L24 12 C24 7.6 27.6 4 32 4 Z M18 24 L18 29 C18 36.7 24.3 43 32 43 C39.7 43 46 36.7 46 29 L46 24 M32 43 L32 51 M22 51 L42 51 M13 19 C9 23 9 29 13 33 M8 15 C3 21 3 31 8 37 M51 19 C55 23 55 29 51 33 M56 15 C61 21 61 31 56 37";
+                    }
+                    NoiseFeature {
+                        label: "Noise Reduction";
+                        icon-path: "M8 26 L8 30 M14 21 L14 35 M20 15 L20 41 M26 8 L26 48 M32 17 L32 39 M38 23 L38 33 M51 18.5 A10.5 10.5 0 1 0 51 39.5 A10.5 10.5 0 1 0 51 18.5 Z M43.6 21.6 L58.4 36.4";
+                    }
+                    NoiseFeature {
+                        label: "Clear Voice";
+                        icon-path: "M15 52 L15 42 C8 37 7 27 11 19 C16 8 29 5 39 12 C45 17 47 23 44 28 L50 35 L43 36 L43 41 C41 45 36 46 31 44 L31 52 L15 52 M55 25 C59 29 59 36 55 40 M60 20 C64 26 64 38 60 44";
+                    }
+                    NoiseFeature {
+                        label: "Clean Audio";
+                        icon-path: "M14 33 L14 27 C14 16 22 8 32 8 C42 8 50 16 50 27 L50 33 M14 31 C10 31 8 34 8 38 L8 44 C8 48 10 51 14 51 C17 51 19 49 19 46 L19 36 C19 33 17 31 14 31 Z M50 31 C54 31 56 34 56 38 L56 44 C56 48 54 51 50 51 C47 51 45 49 45 46 L45 36 C45 33 47 31 50 31 Z";
+                    }
+                    }
+                }
+
+                // Mode options: ON = normal reduction, ADVANCE = reference-mic cancellation.
+                Rectangle {
+                    x: 0px; y: 46px + root.anc-info-progress * 100px;
+                    width: parent.width;
+                    height: root.anc-options-progress * (104px + root.anc-adv-progress * 46px);
+                    opacity: root.anc-options-progress;
+
+                    // ADVANCE: secondary/reference microphone selector.
+                    Rectangle {
+                        x: 0px; y: 4px;
+                        width: parent.width;
+                        height: root.anc-adv-progress * 38px;
+                        opacity: root.anc-adv-alpha;
+                        visible: root.anc-adv-alpha > 0.01;
+                        clip: true;
+
+                        Text {
+                            x: 24px; y: 0px;
+                            height: 34px;
+                            text: "Background noise mic";
+                            color: #c9cfdb;
+                            font-family: "Orbitron";
+                            font-size: 11px;
+                            vertical-alignment: center;
+                        }
+                        Rectangle {
+                            x: parent.width - 24px - self.width;
+                            y: 0px;
+                            width: 230px; height: 34px;
+                            border-radius: 10px;
+                            border-width: 2px;
+                            border-color: #ffffff;
+                            background: mic-pill-touch.has-hover ? #1c1c20 : #141416;
+
+                            Text {
+                                x: 12px; y: 0px;
+                                width: parent.width - 44px;
+                                height: parent.height;
+                                text: root.selected-input >= 0 && root.selected-input < root.input-options.length
+                                    ? root.input-options[root.selected-input] : "";
+                                color: #f2f3f9;
+                                font-family: "Orbitron";
+                                font-size: 11px;
+                                vertical-alignment: center;
+                                overflow: elide;
+                            }
+                            Rectangle {
+                                x: parent.width - 34px; y: 0px;
+                                width: 34px; height: parent.height;
+                                background: #ffffff;
+                                border-top-right-radius: 8px;
+                                border-bottom-right-radius: 8px;
+                            }
+                            mic-pill-touch := TouchArea {
+                                clicked => {
+                                    root.mic-menu-open = !root.mic-menu-open;
+                                    root.source-menu-open = false;
+                                    root.output-menu-open = false;
+                                    if (root.mic-menu-open) {
+                                        root.source-menu-open = false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        x: 24px; y: 10px + root.anc-adv-progress * 42px;
+                        width: parent.width - 48px;
+                        height: 92px;
+                        spacing: 18px;
+                        opacity: root.anc-on-alpha;
+                        visible: root.anc-on-alpha > 0.01;
+
+                        ParamKnob { label: "Noise Reduction"; unit: "%"; value: 70; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Sensitivity"; unit: "%"; value: 55; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Ambient Floor"; unit: " dB"; value: -42; minimum: -80; maximum: 0; }
+                        ParamKnob { label: "Smoothness"; unit: "%"; value: 40; minimum: 0; maximum: 100; }
+                    }
+
+                    HorizontalLayout {
+                        x: 24px; y: 10px + root.anc-adv-progress * 42px;
+                        width: parent.width - 48px;
+                        height: 92px;
+                        spacing: 18px;
+                        opacity: root.anc-adv-alpha;
+                        visible: root.anc-adv-alpha > 0.01;
+
+                        ParamKnob { label: "Noise Reduction"; unit: "%"; value: 75; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Reference Mix"; unit: "%"; value: 55; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Adapt Speed"; unit: "%"; value: 45; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Ambient Floor"; unit: " dB"; value: -45; minimum: -80; maximum: 0; }
+                    }
+                }
+            }
+
+            // ---- Effects & Processing ----
+            HorizontalLayout {
+                height: 46px;
+                spacing: 10px;
+                Text {
+                    text: "Effect and Processing";
+                    color: #ffffff;
+                    font-family: "Orbitron";
+                    font-size: 17px;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                }
+                Rectangle {
+                    width: 128px;
+                    height: 38px;
+                    border-radius: 11px;
+                    border-width: 2px;
+                    border-color: #ffffff;
+                    background: add-hover.has-hover ? #1c1c20 : #141416;
+
+                    Text {
+                        x: 14px; y: 0px;
+                        height: parent.height;
+                        text: "Add";
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 14px;
+                        vertical-alignment: center;
+                    }
+                    Rectangle {
+                        x: parent.width - 36px; y: 0px;
+                        width: 36px; height: parent.height;
+                        background: #ffffff;
+                        border-top-right-radius: 9px;
+                        border-bottom-right-radius: 9px;
+                    }
+                    add-hover := TouchArea {
+                        clicked => { root.add-menu-open = !root.add-menu-open; }
+                    }
+                }
+            }
+
+            // Added effects collapse/expand with height + opacity transitions.
+            VerticalLayout {
+                spacing: 0px;
+
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[0] ? 152px : 0px;
+                    opacity: root.effect-active[0] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Echo"; tag: "TIME";
+                        removed() => { root.effect-active[0] = false; }
+                        ParamKnob { label: "Time"; unit: " ms"; value: 180; minimum: 20; maximum: 600; }
+                        ParamKnob { label: "Feedback"; unit: "%"; value: 35; minimum: 0; maximum: 90; }
+                        ParamKnob { label: "Mix"; unit: "%"; value: 25; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[1] ? 152px : 0px;
+                    opacity: root.effect-active[1] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Delay"; tag: "TIME";
+                        removed() => { root.effect-active[1] = false; }
+                        ParamKnob { label: "Time"; unit: " ms"; value: 320; minimum: 20; maximum: 900; }
+                        ParamKnob { label: "Mix"; unit: "%"; value: 20; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Feedback"; unit: "%"; value: 15; minimum: 0; maximum: 90; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[2] ? 152px : 0px;
+                    opacity: root.effect-active[2] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Slapback"; tag: "TIME";
+                        removed() => { root.effect-active[2] = false; }
+                        ParamKnob { label: "Delay"; unit: " ms"; value: 90; minimum: 20; maximum: 250; }
+                        ParamKnob { label: "Level"; unit: "%"; value: 30; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Tone"; unit: "%"; value: 45; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[3] ? 152px : 0px;
+                    opacity: root.effect-active[3] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Reverb"; tag: "SPACE";
+                        removed() => { root.effect-active[3] = false; }
+                        ParamKnob { label: "Room"; unit: "%"; value: 55; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Decay"; unit: "%"; value: 45; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Wet"; unit: "%"; value: 22; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Pre-delay"; unit: " ms"; value: 20; minimum: 0; maximum: 200; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[4] ? 152px : 0px;
+                    opacity: root.effect-active[4] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Chorus"; tag: "MOD";
+                        removed() => { root.effect-active[4] = false; }
+                        ParamKnob { label: "Rate"; unit: " Hz"; value: 1; minimum: 0; maximum: 10; }
+                        ParamKnob { label: "Depth"; unit: "%"; value: 45; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Mix"; unit: "%"; value: 30; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[5] ? 152px : 0px;
+                    opacity: root.effect-active[5] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Autotune"; tag: "PITCH";
+                        removed() => { root.effect-active[5] = false; }
+                        ParamKnob { label: "Strength"; unit: "%"; value: 80; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Speed"; unit: " ms"; value: 25; minimum: 1; maximum: 200; }
+                        ParamKnob { label: "Retune"; unit: "%"; value: 65; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[6] ? 152px : 0px;
+                    opacity: root.effect-active[6] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Pitch Correction"; tag: "PITCH";
+                        removed() => { root.effect-active[6] = false; }
+                        ParamKnob { label: "Amount"; unit: "%"; value: 65; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Shift"; unit: " st"; value: 0; minimum: -12; maximum: 12; }
+                        ParamKnob { label: "Formant"; unit: "%"; value: 50; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[7] ? 152px : 0px;
+                    opacity: root.effect-active[7] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Vocoder"; tag: "VOICE";
+                        removed() => { root.effect-active[7] = false; }
+                        ParamKnob { label: "Bands"; unit: ""; value: 16; minimum: 4; maximum: 32; }
+                        ParamKnob { label: "Attack"; unit: " ms"; value: 15; minimum: 1; maximum: 100; }
+                        ParamKnob { label: "Mix"; unit: "%"; value: 45; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[8] ? 152px : 0px;
+                    opacity: root.effect-active[8] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Distortion"; tag: "DRIVE";
+                        removed() => { root.effect-active[8] = false; }
+                        ParamKnob { label: "Drive"; unit: "%"; value: 30; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Tone"; unit: "%"; value: 55; minimum: 0; maximum: 100; }
+                        ParamKnob { label: "Mix"; unit: "%"; value: 20; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[9] ? 152px : 0px;
+                    opacity: root.effect-active[9] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Compressor"; tag: "DYNAMICS";
+                        removed() => { root.effect-active[9] = false; }
+                        ParamKnob { label: "Threshold"; unit: " dB"; value: -18; minimum: -60; maximum: 0; }
+                        ParamKnob { label: "Ratio"; unit: ":1"; value: 3; minimum: 1; maximum: 10; }
+                        ParamKnob { label: "Makeup"; unit: " dB"; value: 2; minimum: 0; maximum: 24; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[10] ? 152px : 0px;
+                    opacity: root.effect-active[10] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "De-esser"; tag: "DYNAMICS";
+                        removed() => { root.effect-active[10] = false; }
+                        ParamKnob { label: "Threshold"; unit: " dB"; value: -24; minimum: -60; maximum: 0; }
+                        ParamKnob { label: "Amount"; unit: "%"; value: 40; minimum: 0; maximum: 100; }
+                    }
+                }
+                Rectangle {
+                    width: parent.width;
+                    height: root.effect-active[11] ? 152px : 0px;
+                    opacity: root.effect-active[11] ? 1.0 : 0.0;
+                    clip: true;
+                    animate height, opacity { duration: 750ms; easing: ease-in-out; }
+                    EffectCard {
+                        y: 0px; width: parent.width; height: 142px;
+                        title: "Limiter"; tag: "OUTPUT";
+                        removed() => { root.effect-active[11] = false; }
+                        ParamKnob { label: "Ceiling"; unit: " dB"; value: -1; minimum: -12; maximum: 0; }
+                        ParamKnob { label: "Release"; unit: " ms"; value: 50; minimum: 5; maximum: 500; }
+                    }
+                }
+            }
+            Rectangle { height: 8px; }
+            }
+        }
+    }
+
+    // Floating Add dropdown: opens downward when there is room, otherwise flips upward.
+    if root.add-menu-progress > 0.001: Rectangle {
+        x: viewport.width - 306px;
+        y: (root.fx-menu-open-up
+            ? root.fx-menu-top-open + root.fx-menu-height * (1.0 - root.add-menu-progress)
+            : root.fx-menu-top-down) * 1px;
+        width: 286px;
+        height: root.add-menu-progress * root.fx-menu-height * 1px;
+        opacity: root.add-menu-progress;
+        clip: true;
+
+        Rectangle {
+            y: root.fx-menu-open-up ? -(1.0 - root.add-menu-progress) * root.fx-menu-height * 1px : 0px;
+            width: 286px;
+            height: root.fx-menu-height * 1px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: #0f0f11;
+            clip: true;
+
+            ScrollView {
+                x: 2px; y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                content-width: parent.width - 4px;
+                content-height: root.effect-options.length * 44px + 8px;
+                content-y: 0px;
+                mouse-drag-pan-enabled: true;
+                vertical-scrollbar-policy: ScrollBarPolicy.always-off;
+                horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
+
+                VerticalLayout {
+                    width: parent.width;
+                    padding: 4px;
+                    spacing: 0px;
+                    for item[i] in root.effect-options: EffectMenuItem {
+                        label: item;
+                        active: root.effect-active[i];
+                        picked() => {
+                            root.effect-active[i] = !root.effect-active[i];
+                            root.add-menu-open = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if root.source-menu-open: TouchArea {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height;
+        clicked => { root.source-menu-open = false; }
+    }
+    if root.output-menu-open: TouchArea {
+        x: 0px; y: 0px;
+        width: parent.width; height: parent.height;
+        clicked => { root.output-menu-open = false; }
+    }
+
+    // Mobile microphone source selector backed by the phone's AudioManager list.
+    if root.source-menu-progress > 0.001: Rectangle {
+        x: viewport.width - 288px;
+        y: root.source-menu-clamped-top * 1px;
+        width: 252px;
+        height: root.source-menu-progress * root.source-menu-height * 1px;
+        opacity: root.source-menu-progress;
+        clip: true;
+
+        Rectangle {
+            width: 252px;
+            height: root.source-menu-height * 1px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: #0f0f11;
+            clip: true;
+
+            VerticalLayout {
+                x: 2px; y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                padding: 2px;
+                spacing: 0px;
+
+                for item[i] in root.input-options: Rectangle {
+                    height: 40px;
+                    border-radius: 8px;
+                    background: i == root.selected-input ? #303033 : source-row-touch.has-hover ? #1c1c20 : transparent;
+
+                    source-row-touch := TouchArea {
+                        clicked => {
+                            root.selected-input = i;
+                            root.source-menu-open = false;
+                            root.input-changed(i);
+                        }
+                    }
+                    Text {
+                        x: 12px; y: 0px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: item;
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    // Local audio output selector (Null / WAV / Virtual microphone / device).
+    if root.output-menu-progress > 0.001: Rectangle {
+        x: viewport.width - 288px;
+        y: root.output-menu-clamped-top * 1px;
+        width: 252px;
+        height: root.output-menu-progress * root.output-menu-height * 1px;
+        opacity: root.output-menu-progress;
+        clip: true;
+
+        Rectangle {
+            width: 252px;
+            height: root.output-menu-height * 1px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: #0f0f11;
+            clip: true;
+
+            VerticalLayout {
+                x: 2px; y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                padding: 2px;
+                spacing: 0px;
+
+                for item[i] in root.output-options: Rectangle {
+                    height: 40px;
+                    border-radius: 8px;
+                    background: i == root.selected-output ? #303033 : output-row-touch.has-hover ? #1c1c20 : transparent;
+
+                    output-row-touch := TouchArea {
+                        clicked => {
+                            root.selected-output = i;
+                            root.output-menu-open = false;
+                            root.output-changed(i);
+                        }
+                    }
+                    Text {
+                        x: 12px; y: 0px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: item;
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 11px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+
+    if root.anc-adv-progress > 0.01 && root.mic-menu-progress > 0.001: Rectangle {
+        x: viewport.width - 274px;
+        y: root.mic-menu-clamped-top * 1px;
+        width: 230px;
+        height: root.mic-menu-progress * min(root.source-menu-height, 160.0) * 1px;
+        opacity: root.mic-menu-progress * root.anc-adv-progress;
+        clip: true;
+
+        Rectangle {
+            width: 230px;
+            height: min(root.source-menu-height, 160.0) * 1px;
+            border-radius: 11px;
+            border-width: 2px;
+            border-color: #ffffff;
+            background: #0f0f11;
+            clip: true;
+
+            VerticalLayout {
+                x: 2px; y: 2px;
+                width: parent.width - 4px;
+                height: parent.height - 4px;
+                padding: 2px;
+                spacing: 0px;
+
+                for item[i] in root.input-options: Rectangle {
+                    height: 38px;
+                    border-radius: 8px;
+                    background: i == root.selected-input ? #303033 : mic-row-touch.has-hover ? #1c1c20 : transparent;
+
+                    mic-row-touch := TouchArea {
+                        clicked => {
+                            root.selected-input = i;
+                            root.mic-menu-open = false;
+                            root.input-changed(i);
+                        }
+                    }
+                    Text {
+                        x: 12px; y: 0px;
+                        width: parent.width - 24px;
+                        height: parent.height;
+                        text: item;
+                        color: #f2f3f9;
+                        font-family: "Orbitron";
+                        font-size: 12px;
+                        vertical-alignment: center;
+                        overflow: elide;
+                    }
+                }
+            }
+        }
+    }
+}
+

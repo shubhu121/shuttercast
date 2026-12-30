@@ -134,7 +134,7 @@ val cargoBuild by tasks.registering(CargoBuildTask::class) {
     // A plain directory input can leave Gradle thinking cargoBuild is
     // UP-TO-DATE after Rust source edits; track every source file explicitly.
     rustSources.from(
-        fileTree("../../crates") { include("**/*.rs", "**/Cargo.toml") },
+        fileTree("../../crates") { include("**/*.rs", "**/*.slint", "**/*.svg", "**/*.png", "**/Cargo.toml") },
         layout.projectDirectory.file("../../Cargo.toml"),
         layout.projectDirectory.file("../../Cargo.lock"),
     )

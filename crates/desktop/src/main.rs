@@ -1,10 +1,12 @@
 slint::include_modules!();
 
 mod app;
+mod audio;
 mod config;
 mod gpu_preview;
 mod pipeline;
 mod usb;
+mod virtual_mic;
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -19,6 +21,14 @@ use shuttercast_core::session::Transport;
 use tracing_subscriber::EnvFilter;
 
 use crate::config::{Config, Store};
+
+fn parse_pair_code(value: &str) -> std::result::Result<String, String> {
+    if value.len() == 6 && value.chars().all(|c| c.is_ascii_digit()) {
+        Ok(value.to_string())
+    } else {
+        Err("pairing code must be exactly 6 digits".into())
+    }
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -58,9 +68,24 @@ struct Options {
     bitrate: Option<u32>,
     #[arg(long, value_parser = ["udp", "usb"])]
     transport: Option<String>,
+    /// Phone microphone audio: on or off (default off)
+    #[arg(long, value_parser = ["on", "off"])]
+    audio: Option<String>,
+    /// Opus audio bitrate in kbps
+    #[arg(long, value_name = "KBPS")]
+    audio_bitrate: Option<u32>,
+    /// Audio output when enabled: null, file (WAV), device, or virtual (Linux virtual microphone)
+    #[arg(long, value_parser = ["null", "file", "device", "virtual"])]
+    audio_monitor: Option<String>,
+    /// Write decoded 48 kHz mono PCM to this WAV file (selects --audio-monitor file)
+    #[arg(long, value_name = "PATH")]
+    audio_file: Option<std::path::PathBuf>,
     /// Trust a phone that has not been paired before
     #[arg(long)]
     accept_new: bool,
+    /// Enter the 6-digit pairing code shown on the phone (use with --accept-new)
+    #[arg(long, value_name = "CODE", value_parser = parse_pair_code)]
+    pair_code: Option<String>,
     /// Stop after this many seconds
     #[arg(long, value_name = "SECONDS")]
     duration: Option<u64>,
@@ -112,6 +137,33 @@ fn main() -> Result<()> {
     }
     if let Some(vcam_format) = &options.vcam_format {
         config.vcam_format = vcam_format.clone();
+    }
+    if let Some(audio) = &options.audio {
+        config.audio = audio == "on";
+    }
+    if let Some(bitrate) = options.audio_bitrate {
+        config.audio_bitrate_kbps = bitrate;
+    }
+    if let Some(monitor) = &options.audio_monitor {
+        config.audio_monitor = monitor.clone();
+        config.audio_monitor_explicit = true;
+    }
+    if let Some(file) = &options.audio_file {
+        config.audio_file = file.display().to_string();
+        config.audio_monitor_explicit = true;
+        if options.audio_monitor.is_none() {
+            config.audio_monitor = "file".into();
+        }
+    }
+    // Local dev builds on Linux default to creating the PipeWire/PulseAudio
+    // virtual microphone so the device is immediately visible to other apps.
+    // Explicit CLI/UI choices still win, and open_sink falls back to null if
+    // the audio server is unavailable.
+    if cfg!(all(debug_assertions, target_os = "linux"))
+        && !config.audio_monitor_explicit
+        && config.audio_monitor == "null"
+    {
+        config.audio_monitor = "virtual".into();
     }
 
     if options.list_devices {
@@ -271,12 +323,14 @@ async fn stream_headless(
         tracing::warn!("no output is configured, frames are decoded but not written anywhere");
     }
     tracing::info!(%addr, transport = ?target.transport, virtual_camera = %label, "connecting");
+    let audio_config = config.audio_config();
+    let audio_enabled = audio_config.is_some();
     let connect_options = ConnectOptions {
         addr,
         transport: target.transport,
         media_addr: target.media_addr,
         video: config.video(),
-        audio: None,
+        audio: audio_config,
         timeout: Duration::from_secs(8),
     };
     let receiver_config = ReceiverConfig {
@@ -285,12 +339,18 @@ async fn stream_headless(
         trust: store.trust.clone(),
     };
     let accept_new = options.accept_new;
+    let pair_code = options.pair_code.clone();
     let mut receiver = Receiver::connect(receiver_config, connect_options, move |hello, code| {
         if accept_new {
-            tracing::info!(device = %hello.device_name, code, "trusting this phone from now on");
-            PairingDecision::Accept
+            if let Some(pair_code) = pair_code {
+                tracing::info!(device = %hello.device_name, code = %pair_code, "trusting this phone from now on");
+                PairingDecision::AcceptWithCode(pair_code)
+            } else {
+                tracing::info!(device = %hello.device_name, "trusting this phone from now on");
+                PairingDecision::Accept
+            }
         } else {
-            tracing::error!(device = %hello.device_name, code, "this phone is not paired yet, check the code and rerun with --accept-new");
+            tracing::error!(device = %hello.device_name, code, "this phone is not paired yet, check the code and rerun with --accept-new --pair-code <CODE>");
             PairingDecision::Reject
         }
     })
@@ -303,6 +363,20 @@ async fn stream_headless(
     let mut events = receiver
         .take_events()
         .expect("the receiver has an event queue");
+    let audio = if audio_enabled {
+        receiver.take_audio().map(|audio| {
+            let (sink, label) =
+                audio::open_configured_sink(&config.audio_monitor, &config.audio_file);
+            tracing::info!(sink = %label, "audio output");
+            audio::spawn(audio::AudioInput {
+                audio,
+                sink,
+                equalizer: None,
+            })
+        })
+    } else {
+        None
+    };
     let handle = pipeline::spawn(pipeline::PipelineInput {
         frames,
         codec: app::codec_of(config.video().codec),
@@ -363,6 +437,9 @@ async fn stream_headless(
     }
     receiver.close();
     handle.join();
+    if let Some(audio) = audio {
+        audio.join();
+    }
     Ok(())
 }
 
@@ -409,6 +486,62 @@ mod tests {
             assert_eq!(options.playout_fps_cap, Some(fps));
         }
         assert!(Options::try_parse_from(["shuttercast", "--playout-fps-cap", "-1"]).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_six_digit_pair_code() {
+        let options =
+            Options::try_parse_from(["shuttercast", "--accept-new", "--pair-code", "123456"])
+                .unwrap();
+        assert!(options.accept_new);
+        assert_eq!(options.pair_code.as_deref(), Some("123456"));
+        for invalid in ["12345", "1234567", "12345a", ""] {
+            assert!(
+                Options::try_parse_from(["shuttercast", "--pair-code", invalid]).is_err(),
+                "{invalid} is not a 6-digit code"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_parses_audio_options() {
+        let options = Options::try_parse_from([
+            "shuttercast",
+            "--audio",
+            "on",
+            "--audio-bitrate",
+            "48",
+            "--audio-monitor",
+            "file",
+            "--audio-file",
+            "mic.wav",
+        ])
+        .unwrap();
+        let options2 = Options::try_parse_from(["shuttercast", "--audio", "off"]).unwrap();
+        assert_eq!(options2.audio.as_deref(), Some("off"));
+        assert_eq!(options.audio.as_deref(), Some("on"));
+        assert_eq!(options.audio_bitrate, Some(48));
+        assert_eq!(options.audio_monitor.as_deref(), Some("file"));
+        assert_eq!(
+            options.audio_file.as_deref(),
+            Some(std::path::Path::new("mic.wav"))
+        );
+        assert!(Options::try_parse_from(["shuttercast", "--audio", "maybe"]).is_err());
+        assert!(Options::try_parse_from(["shuttercast", "--audio-monitor", "speaker"]).is_err());
+    }
+
+    #[test]
+    fn cli_accepts_virtual_audio_monitor() {
+        let options =
+            Options::try_parse_from(["shuttercast", "--audio", "on", "--audio-monitor", "virtual"])
+                .unwrap();
+        assert_eq!(options.audio.as_deref(), Some("on"));
+        assert_eq!(options.audio_monitor.as_deref(), Some("virtual"));
+        for monitor in ["null", "file", "device", "virtual"] {
+            let options =
+                Options::try_parse_from(["shuttercast", "--audio-monitor", monitor]).unwrap();
+            assert_eq!(options.audio_monitor.as_deref(), Some(monitor));
+        }
     }
 
     #[test]

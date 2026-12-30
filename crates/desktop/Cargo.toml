@@ -11,10 +11,17 @@ repository.workspace = true
 name = "shuttercast"
 path = "src/main.rs"
 
+[features]
+default = []
+# Optional default-device monitoring via cpal. Linux builds need ALSA headers
+# (libasound2-dev); the default build keeps the safe null/WAV sinks only.
+audio-monitor = ["dep:cpal"]
+
 [dependencies]
 anyhow.workspace = true
 arboard = "3"
 clap.workspace = true
+cpal = { version = "0.18", optional = true }
 dirs.workspace = true
 ffmpeg.workspace = true
 ring.workspace = true

@@ -1,9 +1,9 @@
 import { Button, ComboBox, LineEdit, ScrollView, Slider, Switch } from "std-widgets.slint";
+import { SettingsWindow } from "settings_window.slint";
 
 export struct DeviceItem {
     name: string,
     address: string,
-    code: string,
     kind: string,
 }
 
@@ -98,13 +98,368 @@ component LinkTile inherits Rectangle {
     }
 }
 
+component FlashlightGlyph inherits Rectangle {
+    in property <color> tint: #ffffff;
+    width: 36px;
+    height: 36px;
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 36;
+        viewbox-height: 36;
+        fit: fill;
+        commands: "M 8.7 1.7 L 27.3 1.7 L 27.3 9.9 L 22.1 16.3 L 22.1 33.7 L 13.9 33.7 L 13.9 16.3 L 8.7 9.9 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 3px;
+        stroke-line-join: miter;
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 36;
+        viewbox-height: 36;
+        fit: fill;
+        commands: "M 9.9 6.4 L 26.1 6.4";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 3px;
+        stroke-line-cap: butt;
+    }
+    Rectangle {
+        x: 15.7px;
+        y: 20.7px;
+        width: 4.6px;
+        height: 4.6px;
+        border-radius: 2.3px;
+        background: root.tint;
+    }
+}
+
+component MicrophoneGlyph inherits Rectangle {
+    in property <color> tint: #ffffff;
+    in property <bool> off: false;
+    width: 32px;
+    height: 32px;
+    Rectangle {
+        x: 12px;
+        y: 2px;
+        width: 8px;
+        height: 13px;
+        border-radius: 4px;
+        border-width: 2.5px;
+        border-color: root.tint;
+        background: transparent;
+    }
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 32;
+        viewbox-height: 32;
+        fit: fill;
+        commands: "M 7 15 L 7 17 A 9 9 0 0 0 25 17 L 25 15 M 16 26 L 16 30";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2.5px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    if root.off: Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 32;
+        viewbox-height: 32;
+        fit: fill;
+        commands: "M 4.5 2.5 L 27.5 29.5";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 3px;
+        stroke-line-cap: butt;
+    }
+}
+
+component GearGlyph inherits Rectangle {
+    in property <color> tint: #ffffff;
+    width: 40px;
+    height: 40px;
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: 68.63;
+        viewbox-height: 68.63;
+        fit: fill;
+        commands: "M 55.10 25.70 L 63.76 28.59 L 63.76 40.04 L 55.10 42.93 L 59.19 51.09 L 51.09 59.19 L 42.93 55.10 L 40.04 63.76 L 28.59 63.76 L 25.70 55.10 L 17.54 59.19 L 9.44 51.09 L 13.53 42.93 L 4.87 40.04 L 4.87 28.59 L 13.53 25.70 L 9.44 17.54 L 17.54 9.44 L 25.70 13.53 L 28.59 4.87 L 40.04 4.87 L 42.93 13.53 L 51.09 9.44 L 59.19 17.54 Z";
+        fill: transparent;
+        stroke: root.tint;
+        stroke-width: 2.9px;
+        stroke-line-cap: round;
+        stroke-line-join: round;
+    }
+    Rectangle {
+        x: (parent.width - 8.8px) / 2;
+        y: (parent.height - 8.8px) / 2;
+        width: 8.8px;
+        height: 8.8px;
+        border-radius: 4.4px;
+        background: root.tint;
+    }
+}
+
+component StreamIconButton inherits Rectangle {
+    in property <int> icon: 0;
+    in property <bool> active: false;
+    in property <bool> muted: false;
+    callback clicked();
+
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    border-width: 1.5px;
+    border-color: #ffffff;
+    background: root.active ? #ffffff : (touch.has-hover ? #171717 : transparent);
+    property <color> tint: root.active ? #000000 : #ffffff;
+
+    if root.icon == 0: FlashlightGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        tint: root.tint;
+    }
+    if root.icon == 1: MicrophoneGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        tint: root.tint;
+        off: root.muted;
+    }
+    if root.icon == 2: GearGlyph {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        tint: root.tint;
+    }
+    touch := TouchArea {
+        width: parent.width;
+        height: parent.height;
+        clicked => { root.clicked(); }
+    }
+}
+
+component DesktopCanvas inherits Rectangle {
+    in property <image> frame;
+    in property <bool> streaming: false;
+    in property <bool> connecting: false;
+    in property <bool> video-visible: true;
+    in property <string> device-name: "";
+    in property <int> signal-bars: 0;
+    in property <bool> torch: false;
+    in property <bool> audio-enabled: false;
+    in property <bool> audio-available: false;
+    in property <bool> audio-muted: false;
+    callback torch-toggled(bool);
+    callback mute-toggled(bool);
+    callback settings-requested();
+
+    background: #000000;
+
+    property <float> pw: root.width / 1px;
+    property <float> ph: root.height / 1px;
+    property <float> cut-x: root.pw - 186.0;
+    property <float> notch-y: root.ph - 70.0;
+    property <bool> mic-off: root.audio-muted || !root.audio-enabled || !root.audio-available;
+    property <bool> has-device-line: root.streaming;
+    property <string> status-title: root.streaming ? "Connected"
+        : (root.connecting ? "Connecting" : "Offline");
+    property <string> status-device: root.device-name == "" ? "Phone" : root.device-name;
+
+    // Full preview hidden behind the custom viewport mask below.
+    Rectangle {
+        x: 12px;
+        y: 12px;
+        width: parent.width - 24px;
+        height: parent.height - 24px;
+        background: #000000;
+        clip: true;
+        Image {
+            source: root.frame;
+            image-fit: contain;
+            width: parent.width;
+            height: parent.height;
+            visible: root.streaming && root.video-visible;
+        }
+    }
+
+    if !root.streaming || !root.video-visible: Text {
+        x: (parent.width - 500px) / 2;
+        y: (parent.height - 32px) / 2;
+        width: 500px;
+        height: 32px;
+        text: root.streaming ? "Video hidden"
+            : (root.connecting ? "Connecting…" : "Open Settings to connect your phone");
+        color: #55585f;
+        font-family: "Noto Sans";
+        font-size: 15px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+
+    // Black chrome outside the rounded/notched viewport (even-odd fill).
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: root.pw;
+        viewbox-height: root.ph;
+        fit: fill;
+        fill: #000000;
+        fill-rule: evenodd;
+        stroke: transparent;
+        MoveTo { x: 0.0; y: 0.0; }
+        LineTo { x: root.pw; y: 0.0; }
+        LineTo { x: root.pw; y: root.ph; }
+        LineTo { x: 0.0; y: root.ph; }
+        Close { }
+        MoveTo { x: 30.0; y: 78.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 12.0; y: 96.0; sweep: false; }
+        LineTo { x: 12.0; y: root.ph - 12.0; }
+        LineTo { x: root.cut-x - 18.0; y: root.ph - 12.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: root.cut-x; y: root.ph - 30.0; sweep: false; }
+        LineTo { x: root.cut-x; y: root.notch-y + 18.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: root.cut-x + 18.0; y: root.notch-y; sweep: true; }
+        LineTo { x: root.pw - 34.0; y: root.notch-y; }
+        ArcTo { radius-x: 22.0; radius-y: 22.0; x: root.pw - 12.0; y: root.notch-y - 22.0; sweep: false; }
+        LineTo { x: root.pw - 12.0; y: 12.0; }
+        LineTo { x: 164.0; y: 12.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 146.0; y: 30.0; sweep: false; }
+        LineTo { x: 146.0; y: 60.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 128.0; y: 78.0; sweep: true; }
+        Close { }
+    }
+
+    // Minimal white viewport outline with equal outer margins.
+    Path {
+        width: parent.width;
+        height: parent.height;
+        viewbox-width: root.pw;
+        viewbox-height: root.ph;
+        fit: fill;
+        fill: transparent;
+        stroke: #ffffff;
+        stroke-width: 1.5px;
+        stroke-line-cap: butt;
+        stroke-line-join: miter;
+        MoveTo { x: 30.0; y: 78.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 12.0; y: 96.0; sweep: false; }
+        LineTo { x: 12.0; y: root.ph - 12.0; }
+        LineTo { x: root.cut-x - 18.0; y: root.ph - 12.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: root.cut-x; y: root.ph - 30.0; sweep: false; }
+        LineTo { x: root.cut-x; y: root.notch-y + 18.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: root.cut-x + 18.0; y: root.notch-y; sweep: true; }
+        LineTo { x: root.pw - 34.0; y: root.notch-y; }
+        ArcTo { radius-x: 22.0; radius-y: 22.0; x: root.pw - 12.0; y: root.notch-y - 22.0; sweep: false; }
+        LineTo { x: root.pw - 12.0; y: 12.0; }
+        LineTo { x: 164.0; y: 12.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 146.0; y: 30.0; sweep: false; }
+        LineTo { x: 146.0; y: 60.0; }
+        ArcTo { radius-x: 18.0; radius-y: 18.0; x: 128.0; y: 78.0; sweep: true; }
+        Close { }
+    }
+
+    // Connection status in the top-left cut-out.
+    Text {
+        x: 12px;
+        y: 10.5px;
+        width: 132px;
+        height: 28px;
+        text: root.status-title;
+        color: #ffffff;
+        font-family: "Noto Sans";
+        font-size: root.streaming ? 24px : 22px;
+        font-weight: 400;
+        vertical-alignment: top;
+    }
+    if root.has-device-line: Text {
+        x: 12px;
+        y: 41.5px;
+        width: 72px;
+        height: 28px;
+        text: root.status-device;
+        color: #ffffff;
+        font-family: "Noto Sans";
+        font-size: 24px;
+        font-weight: 400;
+        vertical-alignment: top;
+        overflow: elide;
+    }
+
+    // Signal strength bars.
+    Rectangle {
+        x: 86px;
+        y: 61px;
+        width: 4.2px;
+        height: 7px;
+        background: root.signal-bars >= 1 ? #6aff6f : #263027;
+        opacity: root.streaming ? 1 : 0.35;
+    }
+    Rectangle {
+        x: 94.4px;
+        y: 58px;
+        width: 4.2px;
+        height: 10px;
+        background: root.signal-bars >= 2 ? #6aff6f : #263027;
+        opacity: root.streaming ? 1 : 0.35;
+    }
+    Rectangle {
+        x: 102.8px;
+        y: 53.5px;
+        width: 4.2px;
+        height: 14.5px;
+        background: root.signal-bars >= 3 ? #6aff6f : #263027;
+        opacity: root.streaming ? 1 : 0.35;
+    }
+    Rectangle {
+        x: 111.2px;
+        y: 49px;
+        width: 4.2px;
+        height: 19px;
+        background: root.signal-bars >= 4 ? #6aff6f : #263027;
+        opacity: root.streaming ? 1 : 0.35;
+    }
+
+    // Controls in the bottom-right cut-out with equal 10px inner padding.
+    StreamIconButton {
+        x: parent.width - 176px;
+        y: parent.height - 60px;
+        icon: 0;
+        active: root.torch;
+        clicked => {
+            if (root.streaming) {
+                root.torch-toggled(!root.torch);
+            }
+        }
+    }
+    StreamIconButton {
+        x: parent.width - 118px;
+        y: parent.height - 60px;
+        icon: 1;
+        muted: root.mic-off;
+        clicked => {
+            if (root.streaming && root.audio-enabled && root.audio-available) {
+                root.mute-toggled(!root.audio-muted);
+            }
+        }
+    }
+    StreamIconButton {
+        x: parent.width - 60px;
+        y: parent.height - 60px;
+        icon: 2;
+        clicked => { root.settings-requested(); }
+    }
+}
+
 export component AppWindow inherits Window {
     title: "Shuttercast";
-    preferred-width: 1180px;
-    preferred-height: 760px;
-    min-width: 1100px;
-    min-height: 640px;
-    background: #0d0f14;
+    preferred-width: 1280px;
+    preferred-height: 720px;
+    min-width: 960px;
+    min-height: 540px;
+    background: #000000;
     full-screen: root.fullscreen;
 
     in-out property <[DeviceItem]> devices: [];
@@ -116,6 +471,7 @@ export component AppWindow inherits Window {
     in-out property <bool> show-details: false;
     in-out property <bool> can-reconnect: false;
     in-out property <bool> auto-connect: true;
+    in-out property <bool> auto-scan: false;
     in-out property <string> status: "Looking for phones on this network";
     in-out property <string> device-name: "";
     in-out property <string> transport-label: "";
@@ -133,13 +489,54 @@ export component AppWindow inherits Window {
     in-out property <string> version: "";
     in-out property <[string]> target-options: [];
     in-out property <int> selected-target: 0;
+    in-out property <[string]> height-options: [];
+    in-out property <int> selected-height: 0;
+    in-out property <[string]> width-options: [];
+    in-out property <int> selected-width: 0;
+    in-out property <[string]> fps-options: [];
+    in-out property <int> selected-fps: 0;
     in-out property <[string]> quality-options: [];
     in-out property <int> selected-quality: 2;
+    in-out property <[string]> bitrate-options: ["1.5 Mbps", "4 Mbps", "8 Mbps", "12 Mbps"];
     in-out property <int> selected-bitrate: 1;
     in-out property <int> selected-vcam-format: 0;
+    in-out property <bool> audio-enabled: false;
+    in-out property <bool> audio-available: false;
+    in-out property <bool> audio-muted: false;
+    in-out property <[string]> audio-bitrate-options: ["16 kbps", "24 kbps", "32 kbps", "48 kbps", "64 kbps", "96 kbps"];
+    in-out property <int> selected-audio-bitrate: 2;
+    in-out property <[string]> audio-monitor-options: ["Null (discard)", "WAV file", "Virtual microphone"];
+    in-out property <int> selected-audio-monitor: 0;
+    in-out property <string> audio-file: "";
+    in-out property <[string]> audio-input-options: ["System default (auto)"];
+    in-out property <int> selected-audio-input: 0;
+    in-out property <string> visualizer-area: "";
+    in-out property <[float]> eq-x: [120, 220, 330, 440, 470, 0, 0];
+    in-out property <[float]> eq-y: [80, 90, 100, 110, 120, 0, 0];
+    in-out property <[bool]> eq-clip: [false, false, false, false, false, false, false];
+    in-out property <[float]> eq-spread: [35, 35, 35, 35, 35, 35, 35];
+    in-out property <int> eq-count: 0;
+    in-out property <string> connected-id: "";
+    in-out property <string> connected-address: "";
+    in-out property <string> connecting-target: "";
+    in-out property <int> signal-bars: 0;
+    in-out property <[string]> known-names: [];
+    in-out property <[string]> known-ids: [];
+    in-out property <[string]> known-details: [];
+    in-out property <[string]> known-addresses: [];
+    in-out property <[string]> known-kinds: [];
+    in-out property <[bool]> known-available: [];
+    in-out property <[string]> scan-names: [];
+    in-out property <[string]> scan-details: [];
+    in-out property <[string]> scan-addresses: [];
+    in-out property <[string]> scan-kinds: [];
     in-out property <bool> show-logs: true;
     in-out property <int> selected-camera: 0;
     in-out property <[string]> camera-names: [];
+    in-out property <[string]> camera-facings: [];
+    in-out property <[string]> back-sensor-labels: [];
+    in-out property <[string]> front-sensor-labels: [];
+    in-out property <bool> has-front-camera: true;
     in-out property <bool> mirror: false;
     in-out property <bool> torch: false;
     in-out property <float> zoom: 1;
@@ -152,15 +549,20 @@ export component AppWindow inherits Window {
     in-out property <bool> forget-visible: false;
     in-out property <string> forget-name: "";
     in-out property <bool> about-visible: false;
+    in-out property <bool> settings-visible: false;
 
     callback connect-requested(string);
+    callback connect-with-code-requested(string, string);
     callback disconnect-requested();
     callback reconnect-requested();
-    callback pairing-accepted();
+    callback pairing-accepted(string);
     callback pairing-rejected();
     callback stats-tick();
     callback vcam-format-changed(int);
     callback settings-changed();
+    callback height-changed(int);
+    callback width-changed(int);
+    callback fps-changed(int);
     callback refresh-requested();
     callback camera-changed(int);
     callback torch-changed(bool);
@@ -173,9 +575,16 @@ export component AppWindow inherits Window {
     callback forget-confirmed();
     callback forget-cancelled();
     callback auto-connect-changed(bool);
+    callback auto-scan-changed(bool);
+    callback audio-mute-changed(bool);
+    callback audio-input-changed(int);
+    callback audio-spectrum-tick();
+    callback equalizer-changed();
     callback copy-diagnostics();
     callback about-requested();
     callback about-closed();
+    callback settings-requested();
+    callback settings-closed();
 
     // Event-driven preview: frames arriving from the pipeline request a redraw;
     // the rendering notifier pops one frame per render (CPU fallback in app.rs).
@@ -188,6 +597,11 @@ export component AppWindow inherits Window {
             root.stats-tick();
         }
     }
+    Timer {
+        interval: 33ms;
+        running: root.streaming && root.audio-enabled && root.settings-visible;
+        triggered => { root.audio-spectrum-tick(); }
+    }
 
     init => {
         keys.focus();
@@ -198,6 +612,10 @@ export component AppWindow inherits Window {
         height: parent.height;
         key-pressed(event) => {
             if (event.text == Key.Escape) {
+                if (root.settings-visible) {
+                    root.settings-closed();
+                    return accept;
+                }
                 if (root.about-visible) {
                     root.about-closed();
                     return accept;
@@ -214,9 +632,10 @@ export component AppWindow inherits Window {
             return reject;
         }
         HorizontalLayout {
+            visible: false;
             width: parent.width;
             height: parent.height;
-            if !root.fullscreen: Rectangle {
+            if false: Rectangle {
                 width: 300px;
             background: #12151c;
             VerticalLayout {
@@ -272,7 +691,7 @@ export component AppWindow inherits Window {
                                         overflow: elide;
                                     }
                                     Text {
-                                        text: (item.kind == "usb" ? "USB" : item.address) + " · code " + item.code;
+                                        text: item.kind == "usb" ? "USB" : item.address;
                                         color: #8b93a7;
                                         font-size: 12px;
                                         overflow: elide;
@@ -340,19 +759,6 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
-                HorizontalLayout {
-                    spacing: 8px;
-                    FieldLabel {
-                        text: "Connect automatically";
-                        horizontal-stretch: 1;
-                    }
-                    Switch {
-                        checked <=> root.auto-connect;
-                        toggled => {
-                            root.auto-connect-changed(self.checked);
-                        }
-                    }
-                }
                 SectionLabel {
                     text: "VIRTUAL CAMERA";
                 }
@@ -380,15 +786,10 @@ export component AppWindow inherits Window {
                     font-size: 12px;
                     wrap: word-wrap;
                 }
-                FieldLabel {
-                    text: "Virtual camera format";
-                }
-                ComboBox {
-                    width: 100%;
-                    model: ["NV12 (default)", "YUYV fallback"];
-                    current-index <=> root.selected-vcam-format;
-                    selected => {
-                        root.vcam-format-changed(self.current-index);
+                Button {
+                    text: "Settings";
+                    clicked => {
+                        root.settings-requested();
                     }
                 }
                 HorizontalLayout {
@@ -411,9 +812,10 @@ export component AppWindow inherits Window {
         }
 
         VerticalLayout {
+            horizontal-stretch: 1;
             padding: 20px;
             spacing: 12px;
-            if !root.fullscreen: HorizontalLayout {
+            if false: HorizontalLayout {
                 VerticalLayout {
                     // Status header: only invalidates on the 1 Hz heartbeat or connection changes.
                     cache-rendering-hint: true;
@@ -497,7 +899,7 @@ export component AppWindow inherits Window {
                         horizontal-alignment: center;
                     }
                     Text {
-                        text: "1. Press Start on the phone   2. Pick it in the list   3. Confirm the code";
+                        text: "Open Settings to connect your phone";
                         color: #5d6578;
                         font-size: 13px;
                         horizontal-alignment: center;
@@ -546,7 +948,7 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.streaming: HorizontalLayout {
+            if false: HorizontalLayout {
                 // Camera/chip/slider toolbar: user-driven state only, no video or per-frame properties.
                 cache-rendering-hint: true;
                 spacing: 8px;
@@ -607,7 +1009,7 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if root.streaming && !root.fullscreen: HorizontalLayout {
+            if false: HorizontalLayout {
                 spacing: 10px;
                 StatTile {
                     label: "Latency";
@@ -642,98 +1044,31 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            if !root.fullscreen: HorizontalLayout {
-                spacing: 10px;
-                alignment: start;
-                FieldLabel {
-                    text: "Video target";
-                }
-                ComboBox {
-                    model: root.target-options;
-                    current-index <=> root.selected-target;
-                    selected => {
-                        root.settings-changed();
-                    }
-                }
-                FieldLabel {
-                    text: "Quality";
-                }
-                ComboBox {
-                    model: root.quality-options;
-                    current-index <=> root.selected-quality;
-                    selected => {
-                        root.settings-changed();
-                    }
-                }
-                FieldLabel {
-                    text: "Bitrate";
-                }
-                ComboBox {
-                    model: ["1.5 Mbps", "4 Mbps", "8 Mbps", "12 Mbps"];
-                    current-index <=> root.selected-bitrate;
-                    selected => {
-                        root.settings-changed();
-                    }
-                }
-            }
-            if !root.fullscreen: HorizontalLayout {
-                spacing: 10px;
-                if root.show-logs: Rectangle {
-                    // Diagnostics log changes on events only, never per video frame.
-                    cache-rendering-hint: true;
-                    horizontal-stretch: 1;
-                    height: 78px;
-                    border-radius: 10px;
-                    background: #12151c;
-                    clip: true;
-                    ScrollView {
-                        width: parent.width;
-                        height: parent.height;
-                        VerticalLayout {
-                            padding: 10px;
-                            spacing: 2px;
-                            for line in root.events: Text {
-                                text: line;
-                                color: #8b93a7;
-                                font-size: 12px;
-                                overflow: elide;
-                                width: 100%;
-                            }
-                        }
-                    }
-                }
-                Rectangle {
-                    width: 140px;
-                    height: 78px;
-                    Button {
-                        x: 0;
-                        y: (parent.height - self.height) / 2;
-                        width: parent.width;
-                        text: "Copy diagnostics";
-                        clicked => {
-                            root.copy-diagnostics();
-                        }
-                    }
-                }
-                Rectangle {
-                    width: 110px;
-                    height: 78px;
-                    Button {
-                        x: 0;
-                        y: (parent.height - self.height) / 2;
-                        width: parent.width;
-                        text: root.show-logs ? "Hide logs" : "Show logs";
-                        clicked => {
-                            root.show-logs = !root.show-logs;
-                        }
-                    }
-                }
-            }
         }
+        }
+
+        DesktopCanvas {
+            x: 0px;
+            y: 0px;
+            width: parent.width;
+            height: parent.height;
+            frame: root.frame;
+            streaming: root.streaming;
+            connecting: root.connecting;
+            video-visible: root.video-visible;
+            device-name: root.device-name;
+            signal-bars: root.signal-bars;
+            torch: root.torch;
+            audio-enabled: root.audio-enabled;
+            audio-available: root.audio-available;
+            audio-muted: root.audio-muted;
+            torch-toggled(on) => { root.torch-changed(on); }
+            mute-toggled(muted) => { root.audio-mute-changed(muted); }
+            settings-requested() => { root.settings-requested(); }
         }
     }
 
-    if root.pairing-visible: Rectangle {
+    if false: Rectangle {
         width: parent.width;
         height: parent.height;
         background: #000000aa;
@@ -741,8 +1076,8 @@ export component AppWindow inherits Window {
         Rectangle {
             x: (parent.width - self.width) / 2;
             y: (parent.height - self.height) / 2;
-            width: 380px;
-            height: 260px;
+            width: 420px;
+            height: 280px;
             border-radius: 16px;
             background: #171b24;
             border-width: 1px;
@@ -752,25 +1087,28 @@ export component AppWindow inherits Window {
                 spacing: 12px;
                 alignment: center;
                 Text {
-                    text: "Confirm the code";
+                    text: "Pair with " + root.pairing-device;
                     font-size: 20px;
                     font-weight: 700;
                     color: #f2f4f8;
                     horizontal-alignment: center;
+                    wrap: word-wrap;
                 }
                 Text {
-                    text: "Check that " + root.pairing-device + " shows the same code.";
+                    text: "Enter the 6-digit code shown on the phone";
                     color: #8b93a7;
                     font-size: 13px;
                     horizontal-alignment: center;
                     wrap: word-wrap;
                 }
-                Text {
-                    text: root.pairing-code;
-                    font-size: 40px;
-                    font-weight: 700;
-                    color: #4f8cff;
+                LineEdit {
+                    placeholder-text: "000000";
+                    text <=> root.pairing-code;
                     horizontal-alignment: center;
+                    font-size: 20px;
+                    accepted => {
+                        root.pairing-accepted(root.pairing-code);
+                    }
                 }
                 HorizontalLayout {
                     spacing: 12px;
@@ -782,10 +1120,10 @@ export component AppWindow inherits Window {
                         }
                     }
                     Button {
-                        text: "They match";
+                        text: "Confirm";
                         primary: true;
                         clicked => {
-                            root.pairing-accepted();
+                            root.pairing-accepted(root.pairing-code);
                         }
                     }
                 }
@@ -895,6 +1233,263 @@ export component AppWindow inherits Window {
                     text: "Close";
                     clicked => {
                         root.about-closed();
+                    }
+                }
+            }
+        }
+    }
+
+    if root.settings-visible: SettingsWindow {
+        x: 0px;
+        y: 0px;
+        width: parent.width;
+        height: parent.height;
+        version: root.version;
+        target-options: root.target-options;
+        selected-target <=> root.selected-target;
+        height-options: root.height-options;
+        selected-height <=> root.selected-height;
+        width-options: root.width-options;
+        selected-width <=> root.selected-width;
+        fps-options: root.fps-options;
+        selected-fps <=> root.selected-fps;
+        quality-options: root.quality-options;
+        selected-quality <=> root.selected-quality;
+        bitrate-options: root.bitrate-options;
+        selected-bitrate <=> root.selected-bitrate;
+        audio-enabled <=> root.audio-enabled;
+        audio-available: root.audio-available;
+        audio-muted <=> root.audio-muted;
+        audio-bitrate-options: root.audio-bitrate-options;
+        selected-audio-bitrate <=> root.selected-audio-bitrate;
+        audio-monitor-options: root.audio-monitor-options;
+        selected-audio-monitor <=> root.selected-audio-monitor;
+        audio-file <=> root.audio-file;
+        audio-input-options: root.audio-input-options;
+        selected-audio-input <=> root.selected-audio-input;
+        visualizer-area: root.visualizer-area;
+        eq-x <=> root.eq-x;
+        eq-y <=> root.eq-y;
+        eq-clip <=> root.eq-clip;
+        eq-spread <=> root.eq-spread;
+        eq-count <=> root.eq-count;
+        vcam-name: root.vcam-name;
+        selected-vcam-format <=> root.selected-vcam-format;
+        camera-names: root.camera-names;
+        camera-facings: root.camera-facings;
+        back-sensor-labels: root.back-sensor-labels;
+        front-sensor-labels: root.front-sensor-labels;
+        has-front-camera: root.has-front-camera;
+        selected-camera <=> root.selected-camera;
+        torch-on: root.torch;
+        connected: root.streaming;
+        connecting: root.connecting;
+        device-name: root.device-name;
+        connected-id: root.connected-id;
+        connected-address: root.connected-address;
+        connecting-target: root.connecting-target;
+        transport-label: root.transport-label;
+        latency: root.latency;
+        fps: root.fps;
+        bitrate: root.bitrate;
+        loss: root.loss;
+        known-names: root.known-names;
+        known-ids: root.known-ids;
+        known-details: root.known-details;
+        known-addresses: root.known-addresses;
+        known-kinds: root.known-kinds;
+        known-available: root.known-available;
+        scan-names: root.scan-names;
+        scan-details: root.scan-details;
+        scan-addresses: root.scan-addresses;
+        scan-kinds: root.scan-kinds;
+        auto-connect <=> root.auto-connect;
+        auto-scan <=> root.auto-scan;
+        closed => { root.settings-closed(); }
+        connect-requested(address) => { root.connect-requested(address); }
+        connect-with-code-requested(address, code) => { root.connect-with-code-requested(address, code); }
+        disconnect-requested() => { root.disconnect-requested(); }
+        refresh-requested() => { root.refresh-requested(); }
+        forget-requested(id) => { root.forget-requested(id); }
+        auto-connect-changed(on) => { root.auto-connect-changed(on); }
+        auto-scan-changed(on) => { root.auto-scan-changed(on); }
+        settings-changed() => { root.settings-changed(); }
+        height-changed(index) => { root.height-changed(index); }
+        width-changed(index) => { root.width-changed(index); }
+        fps-changed(index) => { root.fps-changed(index); }
+        audio-mute-changed(muted) => { root.audio-mute-changed(muted); }
+        audio-input-changed(index) => { root.audio-input-changed(index); }
+        equalizer-changed() => { root.equalizer-changed(); }
+        camera-changed(index) => { root.camera-changed(index); }
+        vcam-format-changed(index) => { root.vcam-format-changed(index); }
+        torch-requested(on) => { root.torch-changed(on); }
+    }
+
+    if false: Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #000000aa;
+        TouchArea { }
+        Rectangle {
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            width: min(parent.width - 48px, 620px);
+            height: min(parent.height - 48px, 580px);
+            border-radius: 16px;
+            background: #171b24;
+            border-width: 1px;
+            border-color: #262c3a;
+            VerticalLayout {
+                padding: 24px;
+                spacing: 12px;
+                Text {
+                    text: "Settings";
+                    font-size: 20px;
+                    font-weight: 700;
+                    color: #f2f4f8;
+                }
+                ScrollView {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        spacing: 10px;
+                        padding-right: 8px;
+                        SectionLabel {
+                            text: "CONNECTION";
+                        }
+                        HorizontalLayout {
+                            height: 36px;
+                            FieldLabel {
+                                text: "Auto-connect";
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.auto-connect;
+                                toggled => {
+                                    root.auto-connect-changed(self.checked);
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 36px;
+                            FieldLabel {
+                                text: "Auto-scan for phones";
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.auto-scan;
+                                toggled => {
+                                    root.auto-scan-changed(self.checked);
+                                }
+                            }
+                        }
+                        SectionLabel {
+                            text: "VIDEO";
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            FieldLabel {
+                                text: "Video target";
+                                horizontal-stretch: 1;
+                            }
+                            ComboBox {
+                                width: 260px;
+                                model: root.target-options;
+                                current-index <=> root.selected-target;
+                                selected => {
+                                    root.settings-changed();
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            FieldLabel {
+                                text: "Quality";
+                                horizontal-stretch: 1;
+                            }
+                            ComboBox {
+                                width: 260px;
+                                model: root.quality-options;
+                                current-index <=> root.selected-quality;
+                                selected => {
+                                    root.settings-changed();
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 12px;
+                            FieldLabel {
+                                text: "Bitrate";
+                                horizontal-stretch: 1;
+                            }
+                            ComboBox {
+                                width: 260px;
+                                model: ["1.5 Mbps", "4 Mbps", "8 Mbps", "12 Mbps"];
+                                current-index <=> root.selected-bitrate;
+                                selected => {
+                                    root.settings-changed();
+                                }
+                            }
+                        }
+                        FieldLabel {
+                            text: "Virtual camera format";
+                        }
+                        ComboBox {
+                            width: 100%;
+                            model: ["NV12 (default)", "YUYV fallback"];
+                            current-index <=> root.selected-vcam-format;
+                            selected => {
+                                root.vcam-format-changed(self.current-index);
+                            }
+                        }
+                        SectionLabel {
+                            text: "DIAGNOSTICS";
+                        }
+                        HorizontalLayout {
+                            height: 36px;
+                            FieldLabel {
+                                text: "Show logs";
+                                horizontal-stretch: 1;
+                            }
+                            Switch {
+                                checked <=> root.show-logs;
+                            }
+                        }
+                        Button {
+                            text: "Copy diagnostics";
+                            clicked => {
+                                root.copy-diagnostics();
+                            }
+                        }
+                        if root.show-logs: Rectangle {
+                            height: 150px;
+                            border-radius: 10px;
+                            background: #12151c;
+                            clip: true;
+                            ScrollView {
+                                width: parent.width;
+                                height: parent.height;
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 2px;
+                                    for line in root.events: Text {
+                                        text: line;
+                                        color: #8b93a7;
+                                        font-size: 12px;
+                                        overflow: elide;
+                                        width: 100%;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Close";
+                        clicked => {
+                            root.settings-closed();
+                        }
                     }
                 }
             }

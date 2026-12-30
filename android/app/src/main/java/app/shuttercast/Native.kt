@@ -19,7 +19,22 @@ object Native {
 
     external fun setCameraInfo(cameras: Array<String>)
 
+    external fun setAudioInputs(inputs: Array<String>)
+
+    external fun setAudioCapability(supported: Boolean)
+
+    external fun setAudioPermission(granted: Boolean)
+
+    external fun reportAudioCaptureState(active: Boolean)
+
     external fun setCodecConfig(data: ByteArray)
+
+    external fun pushAudio(
+        buffer: ByteBuffer,
+        size: Int,
+        timestampUs: Long,
+        flags: Int,
+    )
 
     external fun pushVideo(
         buffer: ByteBuffer,

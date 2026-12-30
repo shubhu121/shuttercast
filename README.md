@@ -107,10 +107,12 @@ Install the FFmpeg development libraries and Rust, then build:
 cargo build --release -p shuttercast-desktop
 ```
 
-On Linux, load the loopback module once so that a virtual camera exists:
+On Linux, load the loopback module once so that a virtual camera exists
+(`max_buffers=8` is required by guvcview, which queries at least 3 capture
+buffers; browser WebRTC also works with it):
 
 ```sh
-sudo modprobe v4l2loopback exclusive_caps=1 card_label=Shuttercast
+sudo modprobe v4l2loopback exclusive_caps=1 max_buffers=8 card_label=Shuttercast
 ```
 
 The desktop writes NV12 (`V4L2_MEMORY_MMAP`) to v4l2loopback by default. If

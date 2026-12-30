@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use shuttercast_core::PROTOCOL_VERSION;
 use shuttercast_core::control::{
-    self, CameraState, Feedback, Hello, Message, PairRequest, PairResult, RecordReader,
-    StartStream, StreamReady, write_message,
+    self, AudioInputInfo, AudioInputs, AudioState, CameraState, Feedback, Hello, Message,
+    PairRequest, PairResult, RecordReader, StartStream, StreamReady, write_message,
 };
 use shuttercast_core::crypto::{self, DOMAIN_MEDIA, MediaKey};
 use shuttercast_core::packet::{
@@ -21,7 +21,7 @@ use shuttercast_core::sender::{
     TEST_CLOCK_EPOCH_OFFSET_US, TEST_USB_SEQ_CEILING,
 };
 use shuttercast_core::session::{
-    AudioCodec, AudioConfig, Transport, VideoCapability, VideoCodec, VideoConfig,
+    AudioCapability, AudioCodec, AudioConfig, Transport, VideoCapability, VideoCodec, VideoConfig,
 };
 use shuttercast_core::tls::{self, Identity};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -48,6 +48,49 @@ fn video_config() -> VideoConfig {
 }
 
 async fn start_sender(identity: Identity, approval: ApprovalPolicy) -> Sender {
+    start_sender_with(identity, approval, 8, 0).await
+}
+
+fn audio_capability() -> AudioCapability {
+    AudioCapability {
+        codec: AudioCodec::Opus,
+        sample_rate: 48_000,
+        channels: 1,
+    }
+}
+
+fn audio_config(bitrate_kbps: u32) -> AudioConfig {
+    AudioConfig {
+        codec: AudioCodec::Opus,
+        sample_rate: 48_000,
+        channels: 1,
+        bitrate_kbps,
+    }
+}
+
+async fn start_sender_with(
+    identity: Identity,
+    approval: ApprovalPolicy,
+    max_connections: usize,
+    pairing_code_rotation_secs: u64,
+) -> Sender {
+    start_sender_with_audio(
+        identity,
+        approval,
+        max_connections,
+        pairing_code_rotation_secs,
+        vec![],
+    )
+    .await
+}
+
+async fn start_sender_with_audio(
+    identity: Identity,
+    approval: ApprovalPolicy,
+    max_connections: usize,
+    pairing_code_rotation_secs: u64,
+    audio: Vec<AudioCapability>,
+) -> Sender {
     let config = SenderConfig {
         device_id: DEVICE_ID.into(),
         device_name: "Test Phone".into(),
@@ -65,11 +108,17 @@ async fn start_sender(identity: Identity, approval: ApprovalPolicy) -> Sender {
             max_height: 1080,
             max_fps: 60,
         }],
-        audio: vec![],
+        audio,
         advertise: false,
         advertise_address: None,
+        max_connections,
+        pairing_code_rotation_secs,
     };
     Sender::start(config).await.unwrap()
+}
+
+async fn start_audio_sender(identity: Identity, approval: ApprovalPolicy) -> Sender {
+    start_sender_with_audio(identity, approval, 8, 0, vec![audio_capability()]).await
 }
 
 fn receiver_config(trust: Arc<dyn TrustStore>) -> ReceiverConfig {
@@ -114,6 +163,22 @@ async fn next_event(events: &mut tokio::sync::mpsc::UnboundedReceiver<SenderEven
         .expect("the event channel should stay open")
 }
 
+async fn wait_receiver_event(
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<ReceiverEvent>,
+    mut predicate: impl FnMut(&ReceiverEvent) -> bool,
+) -> ReceiverEvent {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let event = tokio::time::timeout_at(deadline, events.recv())
+            .await
+            .expect("the receiver should emit an event")
+            .expect("the event channel should stay open");
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
 /// Drives the control channel manually to inspect `StreamReady` and media ports.
 async fn raw_start(
     sender: &Sender,
@@ -142,6 +207,7 @@ async fn raw_start(
             client_id: "b".repeat(32),
             client_name: "Raw Client".into(),
             protocol: PROTOCOL_VERSION,
+            code: None,
         }),
     )
     .await
@@ -190,7 +256,10 @@ async fn round_trip(transport: Transport) {
         options(sender.local_addr(), transport, media_addr),
         |hello, code| {
             assert_eq!(hello.device_name, "Test Phone");
-            assert_eq!(code.len(), 6);
+            assert!(
+                code.is_empty(),
+                "pairing code is never advertised or derived from fingerprint"
+            );
             PairingDecision::Accept
         },
     )
@@ -1140,6 +1209,7 @@ async fn v1_peer_is_rejected_with_unsupported_version() {
             client_id: "c".repeat(32),
             client_name: "v1 peer".into(),
             protocol: 1,
+            code: None,
         }),
     )
     .await
@@ -1370,6 +1440,7 @@ async fn goodbye_is_sent_before_close() {
             client_id: "e".repeat(32),
             client_name: "Goodbye Client".into(),
             protocol: PROTOCOL_VERSION,
+            code: None,
         }),
     )
     .await
@@ -1542,6 +1613,7 @@ async fn audio_config_is_rejected_cleanly() {
             client_id: "d".repeat(32),
             client_name: "Audio Test".into(),
             protocol: PROTOCOL_VERSION,
+            code: None,
         }),
     )
     .await
@@ -1573,7 +1645,7 @@ async fn audio_config_is_rejected_cleanly() {
     assert!(!sender.is_streaming());
     assert!(matches!(
         sender.push_audio(&[1, 2, 3], 0),
-        Err(shuttercast_core::Error::Protocol(_))
+        Err(shuttercast_core::Error::NotStreaming)
     ));
     write_message(&mut writer, &Message::Ping(control::Ping { t1: 123 }))
         .await
@@ -1582,6 +1654,507 @@ async fn audio_config_is_rejected_cleanly() {
         records.read_message(&mut reader).await.unwrap(),
         Message::Pong(_)
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_stream_round_trips_and_stops_over_udp_and_usb() {
+    for transport in [Transport::Udp, Transport::Usb] {
+        let media_addr = match transport {
+            Transport::Udp => None,
+            Transport::Usb => Some(usb_addr()),
+            #[allow(deprecated)]
+            Transport::Tcp => unreachable!(),
+        };
+        let mut sender = start_audio_sender(
+            Identity::generate("Shuttercast Test").unwrap(),
+            ApprovalPolicy::Auto,
+        )
+        .await;
+        sender.set_codec_config(SPS.to_vec());
+        let mut sender_events = sender.take_events().unwrap();
+        let mut receiver = Receiver::connect(
+            receiver_config(Arc::new(MemoryTrustStore::default())),
+            ConnectOptions {
+                audio: Some(audio_config(32)),
+                ..options(sender.local_addr(), transport, media_addr)
+            },
+            |hello, _| {
+                assert_eq!(hello.audio, vec![audio_capability()]);
+                PairingDecision::Accept
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(receiver.hello().audio, vec![audio_capability()]);
+        let mut video_frames = receiver.take_frames().unwrap();
+        let mut audio_frames = receiver.take_audio().unwrap();
+        let mut receiver_events = receiver.take_events().unwrap();
+        assert!(matches!(
+            receiver_events.recv().await,
+            Some(ReceiverEvent::StreamStarted {
+                encrypted: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            next_event(&mut sender_events).await,
+            SenderEvent::ClientConnected { .. }
+        ));
+        let started = next_event(&mut sender_events).await;
+        assert!(
+            matches!(&started, SenderEvent::StreamStarted(_, Some(config)) if *config == audio_config(32)),
+            "{started:?}"
+        );
+
+        // Interleaved video and audio are routed by Kind.
+        sender.push_video(&[0x11; 32], 0, true, 0, false).unwrap();
+        sender.push_audio(&[0x22; 1200], 20_000).unwrap();
+        let video = tokio::time::timeout(Duration::from_secs(5), video_frames.recv())
+            .await
+            .expect("a video frame should arrive")
+            .expect("the video channel should stay open");
+        assert!(video.data.ends_with(&[0x11; 32]));
+        assert!(video.is_key());
+        let audio = tokio::time::timeout(Duration::from_secs(5), audio_frames.recv())
+            .await
+            .expect("an audio frame should arrive")
+            .expect("the audio channel should stay open");
+        assert_eq!(audio.data, vec![0x22; 1200]);
+        assert!(audio.is_key());
+        assert_eq!(audio.ts16, 1800);
+
+        // Reuse fragmentation/reassembly for a larger audio payload.
+        let big: Vec<u8> = (0..2500).map(|i| (i % 251) as u8).collect();
+        sender.push_audio(&big, 40_000).unwrap();
+        let audio = tokio::time::timeout(Duration::from_secs(5), audio_frames.recv())
+            .await
+            .expect("a fragmented audio frame should arrive")
+            .expect("the audio channel should stay open");
+        assert_eq!(audio.data, big);
+        assert_eq!(
+            receiver.stats().packets_lost,
+            0,
+            "interleaved audio/video share one media sequence"
+        );
+
+        receiver.send(Message::StopStream).unwrap();
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::StreamStopped(_))
+        })
+        .await;
+        assert_eq!(
+            next_event(&mut sender_events).await,
+            SenderEvent::StreamStopped
+        );
+        assert!(matches!(
+            sender.push_audio(&[1, 2, 3], 60_000),
+            Err(shuttercast_core::Error::NotStreaming)
+        ));
+        assert!(matches!(
+            sender.push_video(&[1, 2, 3], 60_000, true, 0, false),
+            Err(shuttercast_core::Error::NotStreaming)
+        ));
+        receiver.close();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_start_accepts_advertised_config_and_rejects_mismatches() {
+    let mut sender = start_audio_sender(
+        Identity::generate("Shuttercast Test").unwrap(),
+        ApprovalPolicy::Auto,
+    )
+    .await;
+    let _events = sender.take_events().unwrap();
+    let (client_config, _) = tls::client_config().unwrap();
+    let tcp = TcpStream::connect(sender.local_addr()).await.unwrap();
+    let tls = TlsConnector::from(client_config)
+        .connect(tls::server_name().unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut reader, mut writer) = tokio::io::split(tls);
+    let mut records = RecordReader::new();
+    match records.read_message(&mut reader).await.unwrap() {
+        Message::Hello(hello) => assert_eq!(hello.audio, vec![audio_capability()]),
+        other => panic!("expected hello, got {other:?}"),
+    }
+    write_message(
+        &mut writer,
+        &Message::PairRequest(PairRequest {
+            client_id: "f".repeat(32),
+            client_name: "Audio Config Test".into(),
+            protocol: PROTOCOL_VERSION,
+            code: None,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        records.read_message(&mut reader).await.unwrap(),
+        Message::PairResult(PairResult { approved: true, .. })
+    ));
+
+    for invalid in [
+        AudioConfig {
+            sample_rate: 44_100,
+            ..audio_config(32)
+        },
+        AudioConfig {
+            channels: 2,
+            ..audio_config(32)
+        },
+        audio_config(0),
+    ] {
+        write_message(
+            &mut writer,
+            &Message::StartStream(StartStream {
+                video: video_config(),
+                audio: Some(invalid),
+                transport: Transport::Udp,
+                media_port: 0,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            records.read_message(&mut reader).await.unwrap(),
+            Message::Error(err) if err.code == "invalid_audio_config"
+        ));
+        assert!(!sender.is_streaming());
+    }
+
+    write_message(
+        &mut writer,
+        &Message::StartStream(StartStream {
+            video: video_config(),
+            audio: Some(audio_config(32)),
+            transport: Transport::Udp,
+            media_port: 0,
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        records.read_message(&mut reader).await.unwrap(),
+        Message::StreamReady(StreamReady {
+            encrypted: true,
+            ..
+        })
+    ));
+    assert!(sender.is_streaming());
+
+    write_message(&mut writer, &Message::StopStream)
+        .await
+        .unwrap();
+    assert!(matches!(
+        records.read_message(&mut reader).await.unwrap(),
+        Message::StreamStopped(_)
+    ));
+    assert!(!sender.is_streaming());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_mute_gain_and_state_round_trip() {
+    let mut sender = start_audio_sender(
+        Identity::generate("Shuttercast Test").unwrap(),
+        ApprovalPolicy::Auto,
+    )
+    .await;
+    let mut sender_events = sender.take_events().unwrap();
+    let mut receiver = Receiver::connect(
+        receiver_config(Arc::new(MemoryTrustStore::default())),
+        ConnectOptions {
+            audio: Some(audio_config(32)),
+            ..options(sender.local_addr(), Transport::Udp, None)
+        },
+        |_, _| PairingDecision::Accept,
+    )
+    .await
+    .unwrap();
+    let mut receiver_events = receiver.take_events().unwrap();
+    wait_receiver_event(&mut receiver_events, |event| {
+        matches!(event, ReceiverEvent::StreamStarted { .. })
+    })
+    .await;
+    assert!(matches!(
+        next_event(&mut sender_events).await,
+        SenderEvent::ClientConnected { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut sender_events).await,
+        SenderEvent::StreamStarted(_, Some(_))
+    ));
+
+    receiver.set_audio_mute(true).unwrap();
+    assert_eq!(
+        next_event(&mut sender_events).await,
+        SenderEvent::SetAudioMute(true)
+    );
+    assert_eq!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::AudioState(_))
+        })
+        .await,
+        ReceiverEvent::AudioState(AudioState {
+            muted: true,
+            gain: 1.0,
+        })
+    );
+
+    receiver.set_audio_gain(0.5).unwrap();
+    assert_eq!(
+        next_event(&mut sender_events).await,
+        SenderEvent::SetAudioGain(0.5)
+    );
+    assert_eq!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::AudioState(_))
+        })
+        .await,
+        ReceiverEvent::AudioState(AudioState {
+            muted: true,
+            gain: 0.5,
+        })
+    );
+
+    receiver.set_audio_gain(-1.0).unwrap();
+    assert!(matches!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::Error { code, .. } if code == "invalid_audio_gain")
+        })
+        .await,
+        ReceiverEvent::Error { .. }
+    ));
+    receiver.set_audio_gain(0.25).unwrap();
+    assert_eq!(
+        next_event(&mut sender_events).await,
+        SenderEvent::SetAudioGain(0.25)
+    );
+    assert_eq!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::AudioState(_))
+        })
+        .await,
+        ReceiverEvent::AudioState(AudioState {
+            muted: true,
+            gain: 0.25,
+        })
+    );
+
+    assert!(sender.send_audio_state(AudioState {
+        muted: false,
+        gain: 1.25,
+    }));
+    assert_eq!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::AudioState(_))
+        })
+        .await,
+        ReceiverEvent::AudioState(AudioState {
+            muted: false,
+            gain: 1.25,
+        })
+    );
+    receiver.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_input_list_and_selection_round_trip() {
+    let mut sender = start_audio_sender(
+        Identity::generate("Shuttercast Test").unwrap(),
+        ApprovalPolicy::Auto,
+    )
+    .await;
+    let mut sender_events = sender.take_events().unwrap();
+    let mut receiver = Receiver::connect(
+        receiver_config(Arc::new(MemoryTrustStore::default())),
+        ConnectOptions {
+            audio: Some(audio_config(32)),
+            ..options(sender.local_addr(), Transport::Udp, None)
+        },
+        |_, _| PairingDecision::Accept,
+    )
+    .await
+    .unwrap();
+    let mut receiver_events = receiver.take_events().unwrap();
+    wait_receiver_event(&mut receiver_events, |event| {
+        matches!(event, ReceiverEvent::StreamStarted { .. })
+    })
+    .await;
+    assert!(matches!(
+        next_event(&mut sender_events).await,
+        SenderEvent::ClientConnected { .. }
+    ));
+    assert!(matches!(
+        next_event(&mut sender_events).await,
+        SenderEvent::StreamStarted(_, Some(_))
+    ));
+
+    let state = AudioInputs {
+        inputs: vec![
+            AudioInputInfo {
+                id: "11".into(),
+                name: "Phone microphone".into(),
+                kind: "builtin_mic".into(),
+            },
+            AudioInputInfo {
+                id: "12".into(),
+                name: "USB audio".into(),
+                kind: "usb".into(),
+            },
+        ],
+        selected: "11".into(),
+    };
+    assert!(sender.send_audio_inputs(state.clone()));
+    assert_eq!(
+        wait_receiver_event(&mut receiver_events, |event| {
+            matches!(event, ReceiverEvent::AudioInputs(_))
+        })
+        .await,
+        ReceiverEvent::AudioInputs(state)
+    );
+
+    receiver.set_audio_input("12").unwrap();
+    assert_eq!(
+        next_event(&mut sender_events).await,
+        SenderEvent::SetAudioInput("12".into())
+    );
+
+    receiver.set_audio_input("").unwrap();
+    assert_eq!(
+        next_event(&mut sender_events).await,
+        SenderEvent::SetAudioInput(String::new())
+    );
+    receiver.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn audio_queue_drops_oldest_and_does_not_block_video() {
+    let mut sender = start_audio_sender(
+        Identity::generate("Shuttercast Test").unwrap(),
+        ApprovalPolicy::Auto,
+    )
+    .await;
+    let _events = sender.take_events().unwrap();
+    let mut receiver = Receiver::connect(
+        receiver_config(Arc::new(MemoryTrustStore::default())),
+        ConnectOptions {
+            audio: Some(audio_config(32)),
+            ..options(sender.local_addr(), Transport::Udp, None)
+        },
+        |_, _| PairingDecision::Accept,
+    )
+    .await
+    .unwrap();
+    let mut video_frames = receiver.take_frames().unwrap();
+    let mut audio_frames = receiver.take_audio().unwrap();
+
+    // Do not drain audio: 12 x 20 ms frames overflow the 8-frame queue, which
+    // must keep the newest eight (4..=11) and drop the oldest.
+    for index in 0..12u64 {
+        sender
+            .push_audio(&[index as u8; 64], index * 20_000)
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    sender
+        .push_video(&[0xAB; 16], 1_000_000, true, 0, false)
+        .unwrap();
+    let video = tokio::time::timeout(Duration::from_secs(5), video_frames.recv())
+        .await
+        .expect("video must not be blocked by a full audio queue")
+        .expect("the video channel should stay open");
+    assert!(video.data.ends_with(&[0xAB; 16]));
+
+    let mut received = Vec::new();
+    for _ in 0..8 {
+        let frame = tokio::time::timeout(Duration::from_secs(5), audio_frames.recv())
+            .await
+            .expect("the newest eight audio frames should be queued")
+            .expect("the audio channel should stay open");
+        received.push(frame.data[0]);
+    }
+    assert_eq!(received, (4..12).collect::<Vec<_>>());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), audio_frames.recv())
+            .await
+            .is_err(),
+        "dropped oldest frames must not reappear"
+    );
+    receiver.close();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tampered_audio_packets_are_rejected_by_the_receiver() {
+    let mut sender = start_audio_sender(
+        Identity::generate("Shuttercast Test").unwrap(),
+        ApprovalPolicy::Auto,
+    )
+    .await;
+    let _events = sender.take_events().unwrap();
+    let mut receiver = Receiver::connect(
+        receiver_config(Arc::new(MemoryTrustStore::default())),
+        ConnectOptions {
+            audio: Some(audio_config(32)),
+            ..options(sender.local_addr(), Transport::Udp, None)
+        },
+        |_, _| PairingDecision::Accept,
+    )
+    .await
+    .unwrap();
+    let mut receiver_events = receiver.take_events().unwrap();
+    let session_id = match receiver_events.recv().await {
+        Some(ReceiverEvent::StreamStarted { session_id, .. }) => session_id,
+        other => panic!("expected stream_started, got {other:?}"),
+    };
+    let mut audio_frames = receiver.take_audio().unwrap();
+    let attacker = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = ("127.0.0.1", receiver.media_port());
+
+    let header = Header {
+        kind: Kind::Audio,
+        session_id,
+        seq: 0,
+        frame_id: 0,
+        ts16: 0,
+        flags: FLAG_KEY | FLAG_MARKER,
+        frag_index: 0,
+    }
+    .encode();
+    // Unsealed plaintext.
+    attacker
+        .send_to(&[header.as_slice(), &[0xAA; 5]].concat(), target)
+        .await
+        .unwrap();
+    // Ciphertext sealed under an unrelated key.
+    let mut sealed_body = vec![0xBB; 5];
+    MediaKey::new(&[0xCC; 16])
+        .seal(&header, &mut sealed_body, DOMAIN_MEDIA, 0)
+        .unwrap();
+    attacker
+        .send_to(
+            &[header.as_slice(), sealed_body.as_slice()].concat(),
+            target,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        audio_frames.try_recv().is_none(),
+        "forged audio packets must be dropped"
+    );
+
+    sender.push_audio(&[0x42; 7], 33_000).unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), audio_frames.recv())
+        .await
+        .expect("authentic audio should still arrive")
+        .expect("the audio channel should stay open");
+    assert_eq!(frame.data, [0x42; 7]);
+    assert!(frame.is_key());
+    assert_eq!(receiver.stats().packets_received, 1);
+    receiver.close();
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1705,4 +2278,37 @@ async fn a_declined_client_is_asked_again_next_time() {
         ));
     }
     assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rotating_code_pairing_rejects_wrong_code_without_pinning() {
+    let identity = Identity::generate("Shuttercast Test").unwrap();
+    let sender = start_sender_with(identity, ApprovalPolicy::Auto, 2, 300).await;
+    let good = sender.pairing_code();
+    assert_eq!(good.len(), 6);
+    assert!(good.bytes().all(|b| b.is_ascii_digit()));
+    let wrong = if good == "000000" { "000001" } else { "000000" };
+    let trust = Arc::new(MemoryTrustStore::default());
+    let rejected = Receiver::connect(
+        receiver_config(trust.clone()),
+        options(sender.local_addr(), Transport::Udp, None),
+        |_, _| PairingDecision::AcceptWithCode(wrong.into()),
+    )
+    .await;
+    assert!(matches!(
+        rejected,
+        Err(shuttercast_core::Error::PairingRejected(_))
+    ));
+    assert!(
+        trust.pinned_fingerprint(DEVICE_ID).is_none(),
+        "a rejected rotating code must not pin the device"
+    );
+    let accepted = Receiver::connect(
+        receiver_config(trust.clone()),
+        options(sender.local_addr(), Transport::Udp, None),
+        |_, _| PairingDecision::AcceptWithCode(good),
+    )
+    .await;
+    assert!(accepted.is_ok());
+    assert!(trust.pinned_fingerprint(DEVICE_ID).is_some());
 }

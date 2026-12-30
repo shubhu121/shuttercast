@@ -26,7 +26,6 @@ impl Advertiser {
     pub fn start(
         id: &str,
         name: &str,
-        code: &str,
         codecs: &[String],
         address: IpAddr,
         port: u16,
@@ -37,7 +36,7 @@ impl Advertiser {
         );
         let caps = codecs.join(",");
         let ip = address.to_string();
-        let properties = txt_properties(id, name, code, &caps, &ip);
+        let properties = txt_properties(id, name, &caps, &ip);
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             name,
@@ -65,15 +64,13 @@ impl Advertiser {
 fn txt_properties<'a>(
     id: &'a str,
     name: &'a str,
-    code: &'a str,
     caps: &'a str,
     ip: &'a str,
-) -> [(&'a str, &'a str); 6] {
+) -> [(&'a str, &'a str); 5] {
     [
         ("v", TXT_VERSION),
         ("id", id),
         ("name", name),
-        ("code", code),
         ("caps", caps),
         ("ip", ip),
     ]
@@ -140,10 +137,8 @@ fn describe(service: &ResolvedService) -> DiscoveredDevice {
             .get_property_val_str("name")
             .unwrap_or_else(|| service.get_fullname())
             .to_string(),
-        code: service
-            .get_property_val_str("code")
-            .unwrap_or_default()
-            .to_string(),
+        // Pairing codes are intentionally never advertised over mDNS.
+        code: String::new(),
         codecs: service
             .get_property_val_str("caps")
             .unwrap_or_default()
@@ -175,7 +170,7 @@ mod tests {
     fn describe_exposes_protocol_from_txt_v() {
         let address = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
         let ip = address.to_string();
-        let properties = txt_properties("device-1", "Pixel 9", "123456", "h264", &ip);
+        let properties = txt_properties("device-1", "Pixel 9", "h264", &ip);
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             "Pixel 9",
@@ -187,11 +182,12 @@ mod tests {
         .unwrap();
         let resolved = info.as_resolved_service();
         assert_eq!(resolved.get_property_val_str("ip"), Some("192.168.1.20"));
+        assert_eq!(resolved.get_property_val_str("code"), None);
         let device = describe(&resolved);
         assert_eq!(device.protocol, 2);
         assert_eq!(device.id, "device-1");
         assert_eq!(device.name, "Pixel 9");
-        assert_eq!(device.code, "123456");
+        assert_eq!(device.code, "");
         assert_eq!(device.codecs, ["h264"]);
         assert_eq!(
             device.addresses,
@@ -201,7 +197,7 @@ mod tests {
 
     #[test]
     fn txt_properties_advertise_the_ip_explicitly() {
-        let properties = txt_properties("device-2", "Pixel 8", "654321", "h264,h265", "10.0.0.42");
+        let properties = txt_properties("device-2", "Pixel 8", "h264,h265", "10.0.0.42");
         let info = ServiceInfo::new(
             MDNS_SERVICE_TYPE,
             "Pixel 8",
@@ -214,6 +210,7 @@ mod tests {
         let resolved = info.as_resolved_service();
         assert_eq!(resolved.get_property_val_str("v"), Some(TXT_VERSION));
         assert_eq!(resolved.get_property_val_str("ip"), Some("10.0.0.42"));
+        assert_eq!(resolved.get_property_val_str("code"), None);
     }
 
     #[test]

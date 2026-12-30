@@ -7,6 +7,10 @@ import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
@@ -17,6 +21,8 @@ import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import java.net.Inet4Address
 import java.net.NetworkInterface
@@ -27,15 +33,30 @@ class MainActivity : NativeActivity() {
 
     @Volatile
     private var advertisedAddress: String? = null
+    private var audioPermissionKnown = false
+    private var audioManager: AudioManager? = null
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioInputs()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            refreshAudioInputs()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         Log.i("Shuttercast", "MainActivity.onCreate entry")
         Commands.context = applicationContext
-        requestPermissions(
-            arrayOf(Manifest.permission.CAMERA, Manifest.permission.POST_NOTIFICATIONS),
-            PERMISSION_REQUEST,
+        val requested = mutableListOf(
+            Manifest.permission.CAMERA,
+            Manifest.permission.RECORD_AUDIO,
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            requested += Manifest.permission.POST_NOTIFICATIONS
+        }
+        requestPermissions(requested.toTypedArray(), PERMISSION_REQUEST)
         val wifi = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
         multicastLock = wifi.createMulticastLock("shuttercast-mdns").apply {
             setReferenceCounted(false)
@@ -45,6 +66,23 @@ class MainActivity : NativeActivity() {
         // advertises all device cameras (iQOO IDs 0, 1, 3).
         Log.i("Shuttercast", "MainActivity.onCreate calling Native.setCameraInfo/start")
         Native.setCameraInfo(cameraInfo())
+        refreshAudioInputs()
+        audioManager = getSystemService(AudioManager::class.java)
+        runCatching {
+            audioManager?.registerAudioDeviceCallback(
+                audioDeviceCallback,
+                Handler(Looper.getMainLooper()),
+            )
+        }.onFailure { Log.w("Shuttercast", "cannot observe audio devices", it) }
+        val hasMic = packageManager.hasSystemFeature(PackageManager.FEATURE_MICROPHONE)
+        val hasOpus = AudioCapture.hasOpusEncoder()
+        val audioGranted = hasAudioPermission()
+        audioPermissionKnown = audioGranted
+        Log.i("Shuttercast", "audio capability: microphone=$hasMic opus=$hasOpus permission=$audioGranted")
+        Native.setAudioCapability(hasMic && hasOpus)
+        if (audioGranted) {
+            Native.setAudioPermission(true)
+        }
         val address = localAddress()
         advertisedAddress = address.ifEmpty { null }
         Native.start(
@@ -107,6 +145,14 @@ class MainActivity : NativeActivity() {
         if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             Native.setCameraInfo(cameraInfo())
         }
+        refreshAudioInputs()
+        val audioGranted = hasAudioPermission()
+        if (audioGranted) {
+            audioPermissionKnown = true
+            Native.setAudioPermission(true)
+        } else if (audioPermissionKnown) {
+            Native.setAudioPermission(false)
+        }
     }
 
     override fun onRequestPermissionsResult(
@@ -116,16 +162,47 @@ class MainActivity : NativeActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != PERMISSION_REQUEST) return
-        val cameraGranted = permissions.zip(grantResults.toTypedArray()).any { (permission, result) ->
-            permission == Manifest.permission.CAMERA && result == PackageManager.PERMISSION_GRANTED
-        }
+        val cameraGranted = permissionGranted(
+            permissions,
+            grantResults,
+            Manifest.permission.CAMERA,
+        )
+        val audioGranted = permissionGranted(
+            permissions,
+            grantResults,
+            Manifest.permission.RECORD_AUDIO,
+        )
+        audioPermissionKnown = true
+        Native.setAudioPermission(audioGranted)
         Native.reportPermissionResult(requestCode, cameraGranted)
         if (cameraGranted) {
             Native.setCameraInfo(cameraInfo())
         }
     }
 
+    private fun hasAudioPermission(): Boolean =
+        checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+
+    private fun refreshAudioInputs() {
+        val inputs = AudioInputCatalog.encode(applicationContext)
+        Log.i("Shuttercast", "audio inputs: ${inputs.joinToString { it.substringBefore('|') }}")
+        Native.setAudioInputs(inputs)
+    }
+
+    private fun permissionGranted(
+        permissions: Array<out String>,
+        grantResults: IntArray,
+        permission: String,
+    ): Boolean = permissions.indices.any { index ->
+        permissions[index] == permission &&
+            grantResults.getOrNull(index) == PackageManager.PERMISSION_GRANTED
+    }
+
     override fun onDestroy() {
+        runCatching { audioManager?.unregisterAudioDeviceCallback(audioDeviceCallback) }
+            .onFailure { Log.w("Shuttercast", "cannot unregister audio device callback", it) }
+        audioManager = null
         val manager = getSystemService(ConnectivityManager::class.java)
         networkCallbacks.forEach { callback ->
             runCatching { manager?.unregisterNetworkCallback(callback) }
@@ -295,47 +372,51 @@ class MainActivity : NativeActivity() {
         for (size in highSpeedSizes) {
             val ranges = runCatching { map.getHighSpeedVideoFpsRangesFor(size) }
                 .getOrNull() ?: continue
-            val fixedRates = ranges
-                .filter { it.lower == it.upper && it.upper > 30 }
+            val sensorRates = ranges
+                .filter { it.upper > 30 }
                 .map { it.upper }
                 .distinct()
                 .sorted()
-            for (rate in fixedRates) {
-                if (!supports(encoders, size.width, size.height, rate)) continue
+            Log.i(
+                "Shuttercast",
+                "highSpeed size=${size.width}x${size.height} ranges=" +
+                    ranges.joinToString { "[${it.lower},${it.upper}]" } +
+                    " sensorRates=$sensorRates supported=" +
+                    sensorRates.filter { supports(encoders, size.width, size.height, it) } +
+                    " encoderRates=" +
+                    listOf(30, 60, 120, 240).filter {
+                        supports(encoders, size.width, size.height, it)
+                    },
+            )
+            // Constrained high-speed sessions only accept one of the sensor's
+            // high-speed rates (e.g. 120 on the I2127 1080p sensor, not [60,60]).
+            // When the encoder supports 120/240 fps, also expose 60 fps playout
+            // targets driven by the divisible HFR sensor rate.
+            for (sensorRate in sensorRates) {
+                if (!supports(encoders, size.width, size.height, sensorRate)) continue
+                val bitrate = maxBitrate(encoders, size.width, size.height, sensorRate)
                 found += FeasibleTarget(
                     size.width,
                     size.height,
-                    rate,
-                    rate,
-                    maxBitrate(encoders, size.width, size.height, rate),
+                    sensorRate,
+                    sensorRate,
+                    bitrate,
                 )
+                for (playout in intArrayOf(60, 120)) {
+                    if (playout < sensorRate && sensorRate % playout == 0) {
+                        found += FeasibleTarget(
+                            size.width,
+                            size.height,
+                            playout,
+                            sensorRate,
+                            bitrate,
+                        )
+                    }
+                }
             }
-            // Stream a divisible HFR sensor rate (120/240...) and let the
-            // desktop decode all frames, playing out at 60 fps.
-            val divisible = fixedRates.firstOrNull { it >= 60 && it % 60 == 0 }
-            if (divisible != null && divisible != 60
-                && supports(encoders, size.width, size.height, divisible)
-            ) {
-                found += FeasibleTarget(
-                    size.width,
-                    size.height,
-                    60,
-                    divisible,
-                    maxBitrate(encoders, size.width, size.height, divisible),
-                )
-            }
-            // 120 fps playout from a 240 Hz sensor when 120 is not a fixed rate.
-            if (240 in fixedRates && 120 !in fixedRates
-                && supports(encoders, size.width, size.height, 240)
-            ) {
-                found += FeasibleTarget(
-                    size.width,
-                    size.height,
-                    120,
-                    240,
-                    maxBitrate(encoders, size.width, size.height, 240),
-                )
-            }
+            // Encoder-capability bridge: only fixed sensor high-speed rates
+            // (e.g. 120/240) are valid for a two-surface constrained session.
+            // Variable [30,120] ranges are preview-only and cannot encode 60.
         }
         return found.sortedWith(
             compareByDescending<FeasibleTarget> { it.width.toLong() * it.height }
@@ -350,35 +431,148 @@ class MainActivity : NativeActivity() {
         }
         val manager = getSystemService(CameraManager::class.java) ?: return emptyArray()
         val encoders = h264EncoderLimits()
-        return manager.cameraIdList.mapNotNull { id ->
+        val listed = runCatching { manager.cameraIdList.toList() }.getOrDefault(emptyList())
+        val ids = LinkedHashSet<String>()
+        ids.addAll(listed)
+        // Logical multi-camera devices only advertise their physical sensors
+        // through CameraCharacteristics.physicalCameraIds. Include them so a
+        // separately addressable macro / ultra-wide / telephoto sensor can be
+        // selected instead of silently disappearing.
+        for (id in listed) {
             runCatching {
-                val characteristics = manager.getCameraCharacteristics(id)
-                val facing = when (characteristics.get(CameraCharacteristics.LENS_FACING)) {
+                manager.getCameraCharacteristics(id).physicalCameraIds.orEmpty()
+            }.onSuccess { physical ->
+                Log.i("Shuttercast", "camera $id physicalIds=$physical")
+                ids.addAll(physical)
+            }.onFailure { Log.w("Shuttercast", "cannot read physical cameras for $id", it) }
+        }
+        // Some vivo/iQOO firmware hides auxiliary sensors from cameraIdList
+        // while still allowing direct Camera2 access by numeric ID.
+        for (candidate in 0..9) {
+            ids.add(candidate.toString())
+        }
+
+        data class Entry(
+            val id: String,
+            val facing: String,
+            val rotation: Int,
+            val targets: List<FeasibleTarget>,
+            val probe: CameraCatalog.Probe,
+        )
+
+        val entries = ids.mapNotNull { id ->
+            runCatching {
+                val ch = manager.getCameraCharacteristics(id)
+                val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+                val depthOnly = caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT) &&
+                    !caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_BACKWARD_COMPATIBLE)
+                if (depthOnly) {
+                    Log.i("Shuttercast", "cameraProbe id=$id skipped: depth-only output")
+                    return@runCatching null
+                }
+                val facing = when (ch.get(CameraCharacteristics.LENS_FACING)) {
                     CameraCharacteristics.LENS_FACING_FRONT -> "front"
                     CameraCharacteristics.LENS_FACING_BACK -> "back"
                     else -> "external"
                 }
-                val rotation = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
-                val targets = feasibleTargets(characteristics, encoders)
-                Log.i("Shuttercast", "cameraInfo id=$id encoders=${encoders.size} targets=${targets.size} " +
-                    targets.take(12).joinToString { "${it.width}x${it.height}@${it.fps}/${it.sensorFps}" })
-                val largest = targets.maxByOrNull { it.width.toLong() * it.height }
-                val width = largest?.width ?: 1280
-                val height = largest?.height ?: 720
-                val fps = largest?.fps ?: 30
-                val label = when (facing) {
-                    "front" -> "Front camera"
-                    "back" -> "Back camera"
-                    else -> "External camera"
+                val rotation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                val targets = feasibleTargets(ch, encoders)
+                if (targets.isEmpty()) {
+                    Log.i("Shuttercast", "cameraProbe id=$id skipped: no feasible H.264 targets")
+                    return@runCatching null
                 }
-                val spec = targets.joinToString(";") {
-                    "${it.width}:${it.height}:${it.fps}:${it.sensorFps}:${it.maxKbps}"
-                }
-                "$id|$label|$facing|$rotation|$width|$height|$fps|$spec"
-            }.getOrElse {
-                Log.w("Shuttercast", "cannot read camera $id", it)
-                null
+                val active = ch.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                val pixel = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+                val physical = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: 0f
+                val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                val pixelWidth = pixel?.width ?: active?.width() ?: 0
+                val pixelHeight = pixel?.height ?: active?.height() ?: 0
+                val colorFilter = ch.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT)
+                val probe = CameraCatalog.Probe(
+                    id = id,
+                    facing = facing,
+                    pixelWidth = pixelWidth,
+                    pixelHeight = pixelHeight,
+                    sensorWidthMm = physical?.width ?: 0f,
+                    sensorHeightMm = physical?.height ?: 0f,
+                    focalLengthMm = focal,
+                    minFocusDiopters = minFocus,
+                    depthOnly = depthOnly,
+                    monochrome = colorFilter == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_MONO ||
+                        colorFilter == CameraMetadata.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_NIR,
+                )
+                Entry(id, facing, rotation, targets, probe)
+            }.onFailure {
+                Log.d("Shuttercast", "camera id=$id unavailable: ${it.message}")
+            }.getOrNull()
+        }
+
+        // Logical multi-camera IDs and their physical main sensor can report
+        // identical characteristics. Keep only the first (listed) descriptor
+        // instead of showing the same lens twice.
+        data class SensorKey(
+            val facing: String,
+            val pixelWidth: Int,
+            val pixelHeight: Int,
+            val sensorWidth: Int,
+            val sensorHeight: Int,
+            val focalLength: Int,
+            val minFocus: Int,
+            val monochrome: Boolean,
+        )
+        val deduped = mutableListOf<Entry>()
+        val seenSensors = mutableSetOf<SensorKey>()
+        for (entry in entries) {
+            val probe = entry.probe
+            val key = SensorKey(
+                facing = entry.facing,
+                pixelWidth = probe.pixelWidth,
+                pixelHeight = probe.pixelHeight,
+                sensorWidth = (probe.sensorWidthMm * 100f).toInt(),
+                sensorHeight = (probe.sensorHeightMm * 100f).toInt(),
+                focalLength = (probe.focalLengthMm * 100f).toInt(),
+                minFocus = (probe.minFocusDiopters * 100f).toInt(),
+                monochrome = probe.monochrome,
+            )
+            if (!seenSensors.add(key)) {
+                Log.i("Shuttercast", "cameraProbe id=${entry.id} skipped: duplicate of another logical/physical sensor")
+                continue
             }
+            deduped += entry
+        }
+
+        val byId = deduped.associateBy { it.id }
+        Log.i(
+            "Shuttercast",
+            "camera probes: " + deduped.joinToString {
+                val fov = CameraCatalog.fovDegrees(it.probe)
+                "id=${it.id} facing=${it.facing} px=${it.probe.pixelWidth}x${it.probe.pixelHeight} " +
+                    "sensor=${it.probe.sensorWidthMm}x${it.probe.sensorHeightMm}mm " +
+                    "focal=${it.probe.focalLengthMm}mm fov=${"%.1f".format(fov)} " +
+                    "minFocus=${it.probe.minFocusDiopters}D mono=${it.probe.monochrome} " +
+                    "targets=${it.targets.size}"
+            },
+        )
+        val classified = CameraCatalog.classify(deduped.map { it.probe })
+        return classified.mapNotNull { camera ->
+            val entry = byId[camera.id] ?: return@mapNotNull null
+            val targets = entry.targets
+            Log.i(
+                "Shuttercast",
+                "cameraInfo id=${camera.id} label=${camera.label} kind=${camera.kind} " +
+                    "targets=${targets.size} " +
+                    targets.take(12).joinToString { "${it.width}x${it.height}@${it.fps}/${it.sensorFps}" },
+            )
+            val largest = targets.maxByOrNull { it.width.toLong() * it.height }
+            val width = largest?.width ?: 1280
+            val height = largest?.height ?: 720
+            val fps = largest?.fps ?: 30
+            val spec = targets.joinToString(";") {
+                "${it.width}:${it.height}:${it.fps}:${it.sensorFps}:${it.maxKbps}"
+            }
+            "${camera.id}|${camera.label}|${camera.facing}|${entry.rotation}|$width|$height|$fps|$spec"
         }.toTypedArray()
     }
 

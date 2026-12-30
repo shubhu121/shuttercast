@@ -1,6 +1,8 @@
+mod audio;
 mod converter;
 mod decoder;
 
+pub use audio::{AudioDecoder, AudioFrame, OPUS_CHANNELS, OPUS_SAMPLE_RATE};
 pub use converter::{Converter, Scalers};
 pub use decoder::{Codec, Decoder, hardware_acceleration_name};
 pub use ffmpeg::frame::Video as VideoFrame;
@@ -18,6 +20,14 @@ pub enum Error {
     UnsupportedFormat(PixelFormat),
     #[error("rotation must be a multiple of 90 degrees, got {0}")]
     InvalidRotation(u16),
+    #[error("the Opus decoder is not available in this FFmpeg build")]
+    OpusUnavailable,
+    #[error("expected mono audio, got {0} channels")]
+    UnsupportedAudioChannels(u16),
+    #[error("unsupported audio sample format {0:?}")]
+    UnsupportedAudioFormat(ffmpeg::util::format::Sample),
+    #[error("invalid OpusHead extradata: {0}")]
+    InvalidOpusHead(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

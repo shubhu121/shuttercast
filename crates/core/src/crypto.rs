@@ -114,6 +114,9 @@ pub fn fingerprint(certificate_der: &[u8]) -> [u8; 32] {
     out
 }
 
+pub const DEFAULT_PAIRING_CODE_ROTATION_SECS: u64 = 300;
+
+/// Legacy deterministic code used only when code rotation is disabled.
 pub fn pairing_code(fingerprint: &[u8; 32]) -> String {
     let value = u32::from_be_bytes([
         fingerprint[0],
@@ -122,6 +125,50 @@ pub fn pairing_code(fingerprint: &[u8; 32]) -> String {
         fingerprint[3],
     ]) % 1_000_000;
     format!("{value:06}")
+}
+
+fn rotating_code_for_slot(secret: &[u8], slot: u64) -> String {
+    let slot_bytes = slot.to_be_bytes();
+    let mut input = Vec::with_capacity(secret.len() + slot_bytes.len());
+    input.extend_from_slice(secret);
+    input.extend_from_slice(&slot_bytes);
+    let digest = digest(&SHA256, &input);
+    let value = u32::from_be_bytes([
+        digest.as_ref()[0],
+        digest.as_ref()[1],
+        digest.as_ref()[2],
+        digest.as_ref()[3],
+    ]) % 1_000_000;
+    format!("{value:06}")
+}
+
+pub fn now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+/// Rotating six-digit code derived from a private secret (the phone's TLS
+/// private key), never from the public certificate fingerprint. The code
+/// changes every `rotation_secs` seconds.
+pub fn rotating_code_at(secret: &[u8], rotation_secs: u64, unix_secs: u64) -> String {
+    let rotation = rotation_secs.max(1);
+    rotating_code_for_slot(secret, unix_secs / rotation)
+}
+
+pub fn current_pairing_code(secret: &[u8], rotation_secs: u64) -> String {
+    rotating_code_at(secret, rotation_secs, now_unix_secs())
+}
+
+/// Accepts the current code and the previous slot's code, giving clients a
+/// short grace period across a 5-minute rollover.
+pub fn verify_pairing_code(secret: &[u8], code: &str, rotation_secs: u64, unix_secs: u64) -> bool {
+    let rotation = rotation_secs.max(1);
+    let slot = unix_secs / rotation;
+    let candidate = code.trim();
+    candidate == rotating_code_for_slot(secret, slot)
+        || slot > 0 && candidate == rotating_code_for_slot(secret, slot - 1)
 }
 
 #[cfg(test)]
@@ -346,6 +393,52 @@ mod tests {
                 .open(&altered_header, &mut payload, DOMAIN_MEDIA, 0)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn audio_packet_tampering_and_kind_swap_are_detected() {
+        let (sender, _) = derive_keys(&[29u8; 32]).unwrap();
+        let (receiver, _) = derive_keys(&[29u8; 32]).unwrap();
+        let raw = header(Kind::Audio, 0x2ABC, 77);
+        let mut payload = b"opus packet".to_vec();
+        sender.seal(&raw, &mut payload, DOMAIN_MEDIA, 3).unwrap();
+
+        let mut tampered = payload.clone();
+        tampered[0] ^= 0x80;
+        assert!(receiver.open(&raw, &mut tampered, DOMAIN_MEDIA, 3).is_err());
+
+        // Changing Audio (kind 1) to Video (kind 0) changes the AAD even
+        // though the nonce strips the kind bits.
+        let mut swapped_kind = raw;
+        swapped_kind[1] ^= 0x40;
+        let mut copy = payload.clone();
+        assert!(
+            receiver
+                .open(&swapped_kind, &mut copy, DOMAIN_MEDIA, 3)
+                .is_err()
+        );
+        let mut wrong_epoch = payload.clone();
+        assert!(
+            receiver
+                .open(&raw, &mut wrong_epoch, DOMAIN_MEDIA, 2)
+                .is_err()
+        );
+        receiver.open(&raw, &mut payload, DOMAIN_MEDIA, 3).unwrap();
+        assert_eq!(payload, b"opus packet");
+    }
+
+    #[test]
+    fn rotating_codes_change_every_interval_and_accept_previous_slot() {
+        let secret = b"private-phone-key";
+        let a = rotating_code_at(secret, 300, 600);
+        let b = rotating_code_at(secret, 300, 900);
+        assert_eq!(a.len(), 6);
+        assert_ne!(a, b);
+        assert_eq!(a, rotating_code_at(secret, 300, 899));
+        assert!(verify_pairing_code(secret, &a, 300, 1199));
+        assert!(!verify_pairing_code(secret, &a, 300, 1200));
+        assert!(verify_pairing_code(secret, &b, 300, 1200));
+        assert!(!verify_pairing_code(secret, "000000", 300, 1200) || b == "000000");
     }
 
     #[test]

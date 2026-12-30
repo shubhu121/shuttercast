@@ -217,6 +217,8 @@ async fn main() -> Result<()> {
         audio: vec![],
         advertise: false,
         advertise_address: None,
+        max_connections: 8,
+        pairing_code_rotation_secs: 0,
     };
     let mut sender = Sender::start(config).await?;
     let mut events = sender.take_events().expect("the sender has an event queue");

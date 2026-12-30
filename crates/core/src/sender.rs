@@ -19,9 +19,10 @@ use crate::MEDIA_PORT_USB;
 use crate::PROTOCOL_VERSION;
 use crate::clock::monotonic_us;
 use crate::control::{
-    self, CameraState, ErrorMessage, Feedback, Hello, Message, PairRequest, PairResult, Ping, Pong,
-    RECORD_MEDIA, RecordReader, SenderStats, SetCamera, SetMirror, SetRotation, SetTorch, SetZoom,
-    StartStream, StreamReady, StreamStopped,
+    self, AudioInputs, AudioState, CameraState, ErrorMessage, Feedback, Hello, Message,
+    PairRequest, PairResult, Ping, Pong, RECORD_MEDIA, RecordReader, SenderStats, SetAudioGain,
+    SetAudioInput, SetAudioMute, SetCamera, SetMirror, SetRotation, SetTorch, SetZoom, StartStream,
+    StreamReady, StreamStopped,
 };
 use crate::crypto::{self, DOMAIN_ECHO, DOMAIN_MEDIA, DOMAIN_PROBE, MediaKey};
 use crate::discovery::Advertiser;
@@ -40,7 +41,8 @@ use crate::tls::{self, Identity};
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_QUEUED_FRAMES: usize = 8;
-const MAX_CONNECTIONS: usize = 8;
+/// Bounded audio queue (8 x 20 ms Opus = 160 ms) independent of video.
+const MAX_QUEUED_AUDIO_FRAMES: usize = 8;
 const MIN_BITRATE_KBPS: u32 = 300;
 const MAX_BITRATE_KBPS: u32 = 100_000;
 /// Max v2 wire packet: `13 + 1200 + 16 = 1229` bytes, prefixed by `u16_be` on USB bulk.
@@ -105,6 +107,11 @@ pub struct SenderConfig {
     pub audio: Vec<AudioCapability>,
     pub advertise: bool,
     pub advertise_address: Option<IpAddr>,
+    /// Maximum simultaneous control connections accepted.
+    pub max_connections: usize,
+    /// Rotating pairing-code interval in seconds; 0 keeps the legacy static
+    /// fingerprint-derived code and does not require `PairRequest.code`.
+    pub pairing_code_rotation_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +130,9 @@ pub enum SenderEvent {
     SetZoom(f32),
     SetMirror(bool),
     SetRotation(u8),
+    SetAudioMute(bool),
+    SetAudioGain(f32),
+    SetAudioInput(String),
 }
 
 struct MediaFrame {
@@ -135,29 +145,51 @@ struct MediaFrame {
     data: Vec<u8>,
 }
 
+struct MediaQueues {
+    video: VecDeque<MediaFrame>,
+    audio: VecDeque<MediaFrame>,
+}
+
 struct MediaChannel {
     session_id: u32,
-    queue: Mutex<VecDeque<MediaFrame>>,
+    audio_enabled: bool,
+    queues: Mutex<MediaQueues>,
     notify: Notify,
 }
 
 impl MediaChannel {
-    fn new(session_id: u32) -> Self {
+    fn new(session_id: u32, audio_enabled: bool) -> Self {
         Self {
             session_id,
-            queue: Mutex::new(VecDeque::with_capacity(MAX_QUEUED_FRAMES)),
+            audio_enabled,
+            queues: Mutex::new(MediaQueues {
+                video: VecDeque::with_capacity(MAX_QUEUED_FRAMES),
+                audio: VecDeque::with_capacity(MAX_QUEUED_AUDIO_FRAMES),
+            }),
             notify: Notify::new(),
         }
     }
 
-    fn push(&self, frame: MediaFrame) -> bool {
-        let mut queue = self.queue.lock().unwrap();
-        let dropped = queue.len() >= MAX_QUEUED_FRAMES;
+    fn push_video(&self, frame: MediaFrame) -> bool {
+        let mut queues = self.queues.lock().unwrap();
+        let dropped = queues.video.len() >= MAX_QUEUED_FRAMES;
         if dropped {
-            queue.pop_front();
+            queues.video.pop_front();
         }
-        queue.push_back(frame);
-        drop(queue);
+        queues.video.push_back(frame);
+        drop(queues);
+        self.notify.notify_one();
+        dropped
+    }
+
+    fn push_audio(&self, frame: MediaFrame) -> bool {
+        let mut queues = self.queues.lock().unwrap();
+        let dropped = queues.audio.len() >= MAX_QUEUED_AUDIO_FRAMES;
+        if dropped {
+            queues.audio.pop_front();
+        }
+        queues.audio.push_back(frame);
+        drop(queues);
         self.notify.notify_one();
         dropped
     }
@@ -165,7 +197,13 @@ impl MediaChannel {
     async fn next(&self) -> MediaFrame {
         loop {
             let notified = self.notify.notified();
-            if let Some(frame) = self.queue.lock().unwrap().pop_front() {
+            if let Some(frame) = {
+                let mut queues = self.queues.lock().unwrap();
+                queues
+                    .audio
+                    .pop_front()
+                    .or_else(|| queues.video.pop_front())
+            } {
                 return frame;
             }
             notified.await;
@@ -187,6 +225,8 @@ struct Shared {
     media: Mutex<Option<Arc<MediaChannel>>>,
     codec_config: Mutex<Option<Vec<u8>>>,
     frame_counter: AtomicU16,
+    audio_frame_counter: AtomicU16,
+    audio_state: Mutex<AudioState>,
     drop_counter: AtomicU64,
     pending_discont: AtomicBool,
     capture_us: AtomicU64,
@@ -205,6 +245,32 @@ impl Shared {
     fn record_drop(&self) {
         self.drop_counter.fetch_add(1, Ordering::Relaxed);
         self.pending_discont.store(true, Ordering::Relaxed);
+    }
+
+    fn record_audio_drop(&self) {
+        self.drop_counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_frame_failure(&self, kind: Kind) {
+        if kind == Kind::Audio {
+            self.record_audio_drop();
+        } else {
+            self.record_drop();
+            self.emit(SenderEvent::KeyframeRequested);
+        }
+    }
+
+    fn update_audio_state(&self, update: impl FnOnce(&mut AudioState)) -> AudioState {
+        let mut state = self.audio_state.lock().unwrap();
+        update(&mut state);
+        *state
+    }
+
+    fn send_to_receiver(&self, message: Message) -> bool {
+        let Some((_, outbound)) = self.outbound.lock().unwrap().clone() else {
+            return false;
+        };
+        outbound.send(message).is_ok()
     }
 
     fn hello(&self) -> Hello {
@@ -346,7 +412,6 @@ impl Sender {
                 Some(Advertiser::start(
                     &config.device_id,
                     &config.device_name,
-                    &crypto::pairing_code(&fingerprint),
                     &codecs,
                     address,
                     local_addr.port(),
@@ -368,6 +433,11 @@ impl Sender {
             media: Mutex::new(None),
             codec_config: Mutex::new(None),
             frame_counter: AtomicU16::new(0),
+            audio_frame_counter: AtomicU16::new(0),
+            audio_state: Mutex::new(AudioState {
+                muted: false,
+                gain: 1.0,
+            }),
             drop_counter: AtomicU64::new(0),
             pending_discont: AtomicBool::new(false),
             capture_us: AtomicU64::new(0),
@@ -401,7 +471,15 @@ impl Sender {
     }
 
     pub fn pairing_code(&self) -> String {
-        crypto::pairing_code(&self.shared.fingerprint)
+        if self.shared.config.pairing_code_rotation_secs == 0 {
+            crypto::pairing_code(&self.shared.fingerprint)
+        } else {
+            self.shared
+                .config
+                .identity
+                .current_pairing_code(self.shared.config.pairing_code_rotation_secs)
+                .unwrap_or_default()
+        }
     }
 
     /// Media listening port of the active UDP / USB bulk stream (`0` when idle).
@@ -425,10 +503,18 @@ impl Sender {
     /// Push the authoritative camera/torch/mirror/zoom state to the connected
     /// receiver so both UIs stay in sync after local or remote changes.
     pub fn send_camera_state(&self, state: CameraState) -> bool {
-        let Some((_, outbound)) = self.shared.outbound.lock().unwrap().clone() else {
-            return false;
-        };
-        outbound.send(Message::CameraState(state)).is_ok()
+        self.shared.send_to_receiver(Message::CameraState(state))
+    }
+
+    /// Push the current mute/gain state to the connected receiver.
+    pub fn send_audio_state(&self, state: AudioState) -> bool {
+        self.shared.send_to_receiver(Message::AudioState(state))
+    }
+
+    /// Push the available microphone sources and current selection to the
+    /// connected receiver.
+    pub fn send_audio_inputs(&self, state: AudioInputs) -> bool {
+        self.shared.send_to_receiver(Message::AudioInputs(state))
     }
 
     pub fn push_video(
@@ -476,7 +562,7 @@ impl Sender {
             timestamp_us.wrapping_add_signed(TEST_CLOCK_EPOCH_OFFSET_US.load(Ordering::Relaxed)),
             Ordering::Relaxed,
         );
-        let dropped = channel.push(MediaFrame {
+        let dropped = channel.push_video(MediaFrame {
             kind: Kind::Video,
             id,
             ts16,
@@ -490,9 +576,41 @@ impl Sender {
         Ok(())
     }
 
-    /// Audio is reserved in protocol v2 and never streamed.
-    pub fn push_audio(&self, _data: &[u8], _timestamp_us: u64) -> Result<()> {
-        Err(Error::Protocol("audio not supported in protocol v2".into()))
+    /// Queue one Opus packet (normally a single 20 ms frame) for the active
+    /// audio-enabled stream. Audio is fragmented/sealed like video but uses
+    /// its own bounded queue and frame-id sequence.
+    pub fn push_audio(&self, data: &[u8], timestamp_us: u64) -> Result<()> {
+        let channel = self
+            .shared
+            .media
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(Error::NotStreaming)?;
+        if !channel.audio_enabled {
+            return Err(Error::Protocol(
+                "audio was not negotiated for this stream".into(),
+            ));
+        }
+        let id = self
+            .shared
+            .audio_frame_counter
+            .fetch_add(1, Ordering::Relaxed)
+            & FRAME_ID_MASK;
+        let ts16 = (timestamp_us.saturating_mul(90) / 1000) as u16;
+        // Every Opus packet is independently decodable, so mark it KEY; the
+        // shared depacketizer can then resume immediately after packet loss.
+        let dropped = channel.push_audio(MediaFrame {
+            kind: Kind::Audio,
+            id,
+            ts16,
+            flags: FLAG_KEY,
+            data: data.to_vec(),
+        });
+        if dropped {
+            self.shared.record_audio_drop();
+        }
+        Ok(())
     }
 
     pub fn stop(&mut self) {
@@ -527,7 +645,9 @@ async fn accept_loop(
                         continue;
                     }
                 };
-                if shared.connections.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
+                if shared.connections.fetch_add(1, Ordering::SeqCst)
+                    >= shared.config.max_connections.max(1)
+                {
                     shared.connections.fetch_sub(1, Ordering::SeqCst);
                     drop(stream);
                     continue;
@@ -680,21 +800,41 @@ async fn handle(
                     expected: PROTOCOL_VERSION,
                 });
             }
-            let approved = shared.config.clients.is_approved(&request.client_id)
-                || match &shared.config.approval {
-                    ApprovalPolicy::Auto => {
-                        shared.config.clients.approve(&request.client_id);
-                        true
-                    }
-                    ApprovalPolicy::Ask(ask) => {
-                        let accepted = ask(&request);
-                        if accepted {
+            let already_paired = shared.config.clients.is_approved(&request.client_id);
+            let code_ok = if already_paired || shared.config.pairing_code_rotation_secs == 0 {
+                true
+            } else {
+                request.code.as_deref().is_some_and(|code| {
+                    crypto::verify_pairing_code(
+                        shared.config.identity.key_pem.as_bytes(),
+                        code,
+                        shared.config.pairing_code_rotation_secs,
+                        crypto::now_unix_secs(),
+                    )
+                })
+            };
+            let approved = already_paired
+                || (code_ok
+                    && match &shared.config.approval {
+                        ApprovalPolicy::Auto => {
                             shared.config.clients.approve(&request.client_id);
+                            true
                         }
-                        accepted
-                    }
-                };
-            let reason = (!approved).then(|| "declined on the phone".to_string());
+                        ApprovalPolicy::Ask(ask) => {
+                            let accepted = ask(&request);
+                            if accepted {
+                                shared.config.clients.approve(&request.client_id);
+                            }
+                            accepted
+                        }
+                    });
+            let reason = (!approved).then(|| {
+                if !code_ok {
+                    "invalid or expired pairing code".to_string()
+                } else {
+                    "declined on the phone".to_string()
+                }
+            });
             send(
                 writer,
                 &Message::PairResult(PairResult { approved, reason }),
@@ -710,15 +850,10 @@ async fn handle(
             });
         }
         Message::StartStream(start) => {
-            if start.audio.is_some() {
-                send(
-                    writer,
-                    &Message::Error(ErrorMessage {
-                        code: "audio_unsupported".into(),
-                        message: "audio is not supported in protocol v2".into(),
-                    }),
-                )
-                .await?;
+            if let Some(audio) = &start.audio
+                && let Err(error) = validate_audio_config(&shared.config.audio, audio)
+            {
+                send(writer, &Message::Error(error)).await?;
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
             if let Some(previous) = session.take() {
@@ -766,10 +901,73 @@ async fn handle(
         Message::SetRotation(SetRotation { quarter_turns }) => {
             shared.emit(SenderEvent::SetRotation(quarter_turns))
         }
+        Message::SetAudioMute(SetAudioMute { muted }) => {
+            let state = shared.update_audio_state(|state| state.muted = muted);
+            shared.emit(SenderEvent::SetAudioMute(muted));
+            shared.send_to_receiver(Message::AudioState(state));
+        }
+        Message::SetAudioInput(SetAudioInput { input_id }) => {
+            shared.emit(SenderEvent::SetAudioInput(input_id))
+        }
+        Message::SetAudioGain(SetAudioGain { gain }) => {
+            if !gain.is_finite() || gain < 0.0 {
+                send(
+                    writer,
+                    &Message::Error(ErrorMessage {
+                        code: "invalid_audio_gain".into(),
+                        message: "audio gain must be a finite non-negative value".into(),
+                    }),
+                )
+                .await?;
+            } else {
+                let state = shared.update_audio_state(|state| state.gain = gain);
+                shared.emit(SenderEvent::SetAudioGain(gain));
+                shared.send_to_receiver(Message::AudioState(state));
+            }
+        }
         Message::Goodbye => return Ok(std::ops::ControlFlow::Break(())),
         other => tracing::debug!(?other, "ignoring an unexpected control message"),
     }
     Ok(std::ops::ControlFlow::Continue(()))
+}
+
+fn validate_audio_config(
+    capabilities: &[AudioCapability],
+    config: &AudioConfig,
+) -> std::result::Result<(), ErrorMessage> {
+    if capabilities.is_empty() {
+        return Err(ErrorMessage {
+            code: "audio_unsupported".into(),
+            message: "this sender has no audio capture capability".into(),
+        });
+    }
+    if !matches!(config.sample_rate, 16_000 | 24_000 | 48_000)
+        || !(1..=2).contains(&config.channels)
+        || !(1..=1024).contains(&config.bitrate_kbps)
+    {
+        return Err(ErrorMessage {
+            code: "invalid_audio_config".into(),
+            message: format!(
+                "unsupported audio parameters: {} Hz, {} channel(s), {} kbps",
+                config.sample_rate, config.channels, config.bitrate_kbps
+            ),
+        });
+    }
+    let advertised = capabilities.iter().any(|capability| {
+        capability.codec == config.codec
+            && capability.sample_rate == config.sample_rate
+            && capability.channels == config.channels
+    });
+    if !advertised {
+        return Err(ErrorMessage {
+            code: "invalid_audio_config".into(),
+            message: format!(
+                "phone did not advertise {:?} {} Hz {} channel(s)",
+                config.codec, config.sample_rate, config.channels
+            ),
+        });
+    }
+    Ok(())
 }
 
 async fn start_session(
@@ -786,9 +984,10 @@ async fn start_session(
         .map_err(|_| Error::Tls("the system random number generator failed".into()))?;
     // The v2 header carries a 14-bit session id; keep the in-memory id identical.
     let session_id = u32::from_be_bytes(bytes) & 0x3FFF;
-    let channel = Arc::new(MediaChannel::new(session_id));
+    let channel = Arc::new(MediaChannel::new(session_id, start.audio.is_some()));
     *shared.media.lock().unwrap() = Some(channel.clone());
     shared.frame_counter.store(0, Ordering::Relaxed);
+    shared.audio_frame_counter.store(0, Ordering::Relaxed);
     shared.pending_discont.store(false, Ordering::Relaxed);
     shared.capture_us.store(0, Ordering::Relaxed);
     let counters = Arc::new(Counters::default());
@@ -1010,8 +1209,7 @@ async fn run_udp_media(
                     frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
                 ) {
                     tracing::warn!(%err, "cannot fragment a frame");
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                     if fragmenter.exhausted() {
                         break;
                     }
@@ -1034,11 +1232,9 @@ async fn run_udp_media(
                     }
                 }
                 if failed {
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                 } else {
-                    counters.frames.fetch_add(1, Ordering::Relaxed);
-                    counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                    count_frame(&counters, &frame);
                 }
                 if fragmenter.exhausted() {
                     tracing::warn!("the media sequence space is exhausted, ending the session");
@@ -1149,8 +1345,7 @@ async fn run_usb_media(
                     frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
                 ) {
                     tracing::warn!(%err, "cannot fragment a frame");
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                     if seq_exhausted(&fragmenter, ceiling) {
                         break;
                     }
@@ -1184,12 +1379,10 @@ async fn run_usb_media(
                 }
                 if failed {
                     tracing::warn!("usb bulk media write failed, ending the session");
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                     break;
                 }
-                counters.frames.fetch_add(1, Ordering::Relaxed);
-                counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                count_frame(&counters, &frame);
                 if seq_exhausted(&fragmenter, ceiling) {
                     tracing::warn!("the media sequence space is exhausted, ending the session");
                     break;
@@ -1233,8 +1426,7 @@ async fn run_tcp_media(
                     frame.kind, frame.id, frame.ts16, frame.flags, &frame.data, &mut packets,
                 ) {
                     tracing::warn!(%err, "cannot fragment a frame");
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                     if fragmenter.exhausted() {
                         break;
                     }
@@ -1258,12 +1450,10 @@ async fn run_tcp_media(
                     }
                 }
                 if failed {
-                    shared.record_drop();
-                    shared.emit(SenderEvent::KeyframeRequested);
+                    shared.record_frame_failure(frame.kind);
                     break;
                 }
-                counters.frames.fetch_add(1, Ordering::Relaxed);
-                counters.bytes.fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+                count_frame(&counters, &frame);
                 if fragmenter.exhausted() {
                     tracing::warn!("the media sequence space is exhausted, ending the session");
                     break;
@@ -1277,6 +1467,15 @@ async fn run_tcp_media(
     }
 }
 
+fn count_frame(counters: &Counters, frame: &MediaFrame) {
+    if frame.kind == Kind::Video {
+        counters.frames.fetch_add(1, Ordering::Relaxed);
+        counters
+            .bytes
+            .fetch_add(frame.data.len() as u64, Ordering::Relaxed);
+    }
+}
+
 fn take_stats(counters: &Counters, shared: &Shared) -> SenderStats {
     let frames = counters.frames.swap(0, Ordering::Relaxed);
     let bytes = counters.bytes.swap(0, Ordering::Relaxed);
@@ -1286,5 +1485,42 @@ fn take_stats(counters: &Counters, shared: &Shared) -> SenderStats {
         bitrate_kbps: (bytes * 8 / 1000) as u32,
         dropped_frames: shared.drop_counter.load(Ordering::Relaxed),
         capture_us: (capture != 0).then_some(capture),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn media_frame(kind: Kind, id: u16) -> MediaFrame {
+        MediaFrame {
+            kind,
+            id,
+            ts16: id,
+            flags: if kind == Kind::Audio { FLAG_KEY } else { 0 },
+            data: vec![id as u8],
+        }
+    }
+
+    #[tokio::test]
+    async fn audio_queue_is_bounded_independently_from_video() {
+        let channel = MediaChannel::new(7, true);
+        for id in 0..10 {
+            let dropped = channel.push_audio(media_frame(Kind::Audio, id));
+            assert_eq!(dropped, id >= MAX_QUEUED_AUDIO_FRAMES as u16);
+        }
+        assert!(!channel.push_video(media_frame(Kind::Video, 99)));
+
+        for id in 2..10 {
+            let frame = channel.next().await;
+            assert_eq!(frame.kind, Kind::Audio);
+            assert_eq!(frame.id, id);
+        }
+        // The video frame survived the audio queue overflow untouched.
+        let video = channel.next().await;
+        assert_eq!(video.kind, Kind::Video);
+        assert_eq!(video.id, 99);
+        assert!(channel.audio_enabled);
+        assert!(!MediaChannel::new(8, false).audio_enabled);
     }
 }

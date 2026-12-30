@@ -87,50 +87,6 @@ impl<'de> Deserialize<'de> for Transport {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usb_and_deprecated_tcp_serialize_as_usb() {
-        let usb = Transport::Usb;
-        #[allow(deprecated)]
-        let tcp = Transport::Tcp;
-        let mut a = Vec::new();
-        let mut b = Vec::new();
-        ciborium::into_writer(&usb, &mut a).unwrap();
-        ciborium::into_writer(&tcp, &mut b).unwrap();
-        assert_eq!(a, b);
-        assert_eq!(
-            ciborium::from_reader::<Transport, _>(a.as_slice()).unwrap(),
-            Transport::Usb
-        );
-        assert_eq!(
-            ciborium::from_reader::<Transport, _>(b.as_slice()).unwrap(),
-            Transport::Usb
-        );
-    }
-
-    #[test]
-    fn legacy_tcp_txt_decodes_to_usb_and_udp_stays_udp() {
-        let mut udp = Vec::new();
-        ciborium::into_writer(&Transport::Udp, &mut udp).unwrap();
-        assert_eq!(
-            ciborium::from_reader::<Transport, _>(udp.as_slice()).unwrap(),
-            Transport::Udp
-        );
-        let mut legacy = Vec::new();
-        ciborium::into_writer("tcp", &mut legacy).unwrap();
-        assert_eq!(
-            ciborium::from_reader::<Transport, _>(legacy.as_slice()).unwrap(),
-            Transport::Usb
-        );
-        let mut unknown = Vec::new();
-        ciborium::into_writer("sdp", &mut unknown).unwrap();
-        assert!(ciborium::from_reader::<Transport, _>(unknown.as_slice()).is_err());
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Facing {
@@ -263,4 +219,48 @@ pub struct AudioConfig {
     pub sample_rate: u32,
     pub channels: u8,
     pub bitrate_kbps: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usb_and_deprecated_tcp_serialize_as_usb() {
+        let usb = Transport::Usb;
+        #[allow(deprecated)]
+        let tcp = Transport::Tcp;
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        ciborium::into_writer(&usb, &mut a).unwrap();
+        ciborium::into_writer(&tcp, &mut b).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(
+            ciborium::from_reader::<Transport, _>(a.as_slice()).unwrap(),
+            Transport::Usb
+        );
+        assert_eq!(
+            ciborium::from_reader::<Transport, _>(b.as_slice()).unwrap(),
+            Transport::Usb
+        );
+    }
+
+    #[test]
+    fn legacy_tcp_txt_decodes_to_usb_and_udp_stays_udp() {
+        let mut udp = Vec::new();
+        ciborium::into_writer(&Transport::Udp, &mut udp).unwrap();
+        assert_eq!(
+            ciborium::from_reader::<Transport, _>(udp.as_slice()).unwrap(),
+            Transport::Udp
+        );
+        let mut legacy = Vec::new();
+        ciborium::into_writer("tcp", &mut legacy).unwrap();
+        assert_eq!(
+            ciborium::from_reader::<Transport, _>(legacy.as_slice()).unwrap(),
+            Transport::Usb
+        );
+        let mut unknown = Vec::new();
+        ciborium::into_writer("sdp", &mut unknown).unwrap();
+        assert!(ciborium::from_reader::<Transport, _>(unknown.as_slice()).is_err());
+    }
 }

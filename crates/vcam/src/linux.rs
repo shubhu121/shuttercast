@@ -606,6 +606,16 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
         0 => format.frame_size(),
         size => size as usize,
     };
+    // guvcview asks for >=3 capture buffers; v4l2loopback's default
+    // max_buffers=2 makes VIDIOC_QUERYBUF fail with EINVAL on the reader.
+    if let Some(max_buffers) = max_buffers_param()
+        && max_buffers < 3
+    {
+        tracing::warn!(
+            max_buffers,
+            "v4l2loopback max_buffers is below 3; guvcview will fail to start a stream. Reload with: sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 max_buffers=8 card_label=Shuttercast"
+        );
+    }
 
     // NV12 MMAP streaming avoids an NV12->YUYV conversion; the single pixel
     // copy into the mmap ring remains. YUYV keeps the v1 write() path.
@@ -636,14 +646,21 @@ pub fn open(id: &str, format: Format) -> Result<Box<dyn VirtualCamera>> {
     }))
 }
 
+/// Reads v4l2loopback's `max_buffers` module parameter, if exposed.
+fn max_buffers_param() -> Option<u32> {
+    std::fs::read_to_string("/sys/module/v4l2loopback/parameters/max_buffers")
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+}
+
 pub fn hint() -> Option<String> {
     match devices() {
         Ok(found) if !found.is_empty() => None,
         _ if Path::new("/sys/module/v4l2loopback").exists() => Some(
-            "create a loopback device with: sudo v4l2loopback-ctl -a -n Shuttercast (YUYV and NV12 MMAP supported)".to_string(),
+            "create a loopback device with: sudo v4l2loopback-ctl -a -n Shuttercast max_buffers=8 (guvcview needs >=3 buffers)".to_string(),
         ),
         _ => Some(
-            "load the kernel module with: sudo modprobe v4l2loopback exclusive_caps=1 card_label=Shuttercast (YUYV and NV12 MMAP supported)"
+            "load the kernel module with: sudo modprobe v4l2loopback exclusive_caps=1 max_buffers=8 card_label=Shuttercast (guvcview needs >=3 buffers)"
                 .to_string(),
         ),
     }

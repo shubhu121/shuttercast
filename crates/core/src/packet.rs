@@ -38,7 +38,8 @@ const MAX_POOL_BUFFERS: usize = MAX_FRAGMENTS * 8;
 #[repr(u8)]
 pub enum Kind {
     Video = 0,
-    /// Reserved in v2 (audio de-scoped); retained for wire compatibility.
+    /// One Opus packet per frame, sealed/framed like video and routed to the
+    /// separate bounded audio queue.
     Audio = 1,
     Probe = 2,
 }
@@ -468,6 +469,21 @@ impl Depacketizer {
 
     pub fn push(&mut self, header: &Header, payload: &[u8], now: Instant) -> Option<Frame> {
         self.account_seq(header.seq);
+        self.push_inner(header, payload, now)
+    }
+
+    /// Reassemble without touching sequence-loss counters. Used when the
+    /// receiver tracks the shared media sequence across packet kinds itself.
+    pub(crate) fn push_reassembled(
+        &mut self,
+        header: &Header,
+        payload: &[u8],
+        now: Instant,
+    ) -> Option<Frame> {
+        self.push_inner(header, payload, now)
+    }
+
+    fn push_inner(&mut self, header: &Header, payload: &[u8], now: Instant) -> Option<Frame> {
         if payload.len() > self.max_payload {
             self.stats.frames_dropped += 1;
             self.reset();
@@ -1401,6 +1417,56 @@ mod tests {
         );
         assert_eq!(depacketizer.stats().packets_late, 1);
         assert_eq!(depacketizer.stats().packets_lost, 3);
+    }
+
+    #[test]
+    fn audio_frames_fragment_out_of_order_and_recover_after_loss() {
+        let mut fragmenter = Fragmenter::new(0x2ABC, 100);
+        let data: Vec<u8> = (0..250).map(|i| (i * 17 % 251) as u8).collect();
+        let packets = fragmenter
+            .split(Kind::Audio, 7, 1234, FLAG_KEY, &data)
+            .unwrap();
+        assert_eq!(packets.len(), 3);
+        assert!(packets.iter().all(|p| p.header.kind == Kind::Audio));
+
+        let mut depacketizer = Depacketizer::new(Duration::from_millis(30));
+        let now = Instant::now();
+        let mut delivered = None;
+        for index in [2usize, 0, 1] {
+            let encoded = packets[index].encode();
+            let decoded = Packet::decode(&encoded).unwrap();
+            assert_eq!(decoded.header.kind, Kind::Audio);
+            delivered = depacketizer
+                .push(&decoded.header, &decoded.payload, now)
+                .or(delivered);
+        }
+        let frame = delivered.expect("reordered audio fragments must reassemble");
+        assert_eq!(frame.id, 7);
+        assert_eq!(frame.ts16, 1234);
+        assert!(frame.is_key());
+        assert_eq!(frame.data, data);
+        assert_eq!(depacketizer.stats().frames_delivered, 1);
+
+        // Lose an audio packet and its fragments; the next KEY-marked Opus
+        // packet is independently decodable and resumes delivery.
+        let lost = fragmenter
+            .split(Kind::Audio, 8, 1300, FLAG_KEY, &[0x44; 250])
+            .unwrap();
+        assert!(
+            depacketizer
+                .push(&lost[0].header, &lost[0].payload, now)
+                .is_none()
+        );
+        assert!(depacketizer.poll(now + Duration::from_millis(31)));
+        let next = fragmenter
+            .split(Kind::Audio, 9, 1400, FLAG_KEY, &[0x55; 32])
+            .unwrap();
+        let frame = depacketizer
+            .push(&next[0].header, &next[0].payload, now)
+            .expect("next key-marked audio frame must recover");
+        assert_eq!(frame.id, 9);
+        assert_eq!(frame.data, [0x55; 32]);
+        assert!(!depacketizer.waiting_for_key());
     }
 
     #[test]

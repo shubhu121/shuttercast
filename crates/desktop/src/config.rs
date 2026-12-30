@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use shuttercast_core::receiver::TrustStore;
-use shuttercast_core::session::{QualityProfile, Transport, VideoCodec, VideoConfig};
+use shuttercast_core::session::{
+    AudioCodec, AudioConfig, QualityProfile, Transport, VideoCodec, VideoConfig,
+};
 
 pub const BITRATES: [u32; 4] = [1500, 4000, 8000, 12000];
 
@@ -17,6 +19,14 @@ fn default_vcam_format() -> String {
 
 fn default_playout_fps_cap() -> u32 {
     60
+}
+
+fn default_audio_bitrate_kbps() -> u32 {
+    32
+}
+
+fn default_audio_monitor() -> String {
+    "null".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -37,9 +47,33 @@ pub struct Config {
     /// Maximum playout rate in fps for sinks and preview; 0 means uncapped.
     #[serde(default = "default_playout_fps_cap")]
     pub playout_fps_cap: u32,
+    /// Negotiate phone microphone audio (Opus 48 kHz mono) for the next stream.
+    #[serde(default)]
+    pub audio: bool,
+    /// Opus audio bitrate requested in kbps.
+    #[serde(default = "default_audio_bitrate_kbps")]
+    pub audio_bitrate_kbps: u32,
+    /// Decoded audio output: "null" (discard), "file" (WAV), "device"
+    /// (default output), or "virtual" (Linux virtual microphone).
+    #[serde(default = "default_audio_monitor")]
+    pub audio_monitor: String,
+    /// True once the monitor output was explicitly chosen by CLI/UI, so the
+    /// local-dev Linux virtual-microphone default does not override it.
+    #[serde(default)]
+    pub audio_monitor_explicit: bool,
+    /// WAV path used when `audio_monitor = "file"`.
+    #[serde(default)]
+    pub audio_file: String,
     pub mirror: bool,
     pub auto_connect: bool,
+    #[serde(default)]
+    pub auto_scan: bool,
     pub last_address: String,
+    /// Targets ("usb:<serial>" or "HOST:PORT") that have completed pairing at
+    /// least once. Auto-connect only reconnects these, so opening the app never
+    /// pops a pairing dialog for an unpaired device without user action.
+    #[serde(default)]
+    pub paired_targets: Vec<String>,
 }
 
 impl Default for Config {
@@ -56,9 +90,16 @@ impl Default for Config {
             vcam: "auto".into(),
             vcam_format: default_vcam_format(),
             playout_fps_cap: default_playout_fps_cap(),
+            audio: false,
+            audio_bitrate_kbps: default_audio_bitrate_kbps(),
+            audio_monitor: default_audio_monitor(),
+            audio_monitor_explicit: false,
+            audio_file: String::new(),
             mirror: false,
             auto_connect: true,
+            auto_scan: false,
             last_address: String::new(),
+            paired_targets: Vec::new(),
         }
     }
 }
@@ -93,6 +134,16 @@ impl Config {
             "tcp" | "usb" => Transport::Usb,
             _ => Transport::Udp,
         }
+    }
+
+    /// Audio negotiated with the phone, or `None` when audio is disabled.
+    pub fn audio_config(&self) -> Option<AudioConfig> {
+        self.audio.then_some(AudioConfig {
+            codec: AudioCodec::Opus,
+            sample_rate: shuttercast_codec::OPUS_SAMPLE_RATE,
+            channels: shuttercast_codec::OPUS_CHANNELS as u8,
+            bitrate_kbps: self.audio_bitrate_kbps,
+        })
     }
 
     pub fn bitrate_index(&self) -> i32 {
@@ -418,11 +469,81 @@ mod tests {
         config.height = 360;
         config.mirror = true;
         config.auto_connect = false;
+        config.auto_scan = true;
         config.last_address = "192.168.1.20:4747".into();
         config.vcam_format = "yuyv".into();
         store.save(&config).unwrap();
         assert_eq!(store.config(), config);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_config_files_default_auto_scan_off() {
+        let config: Config = toml::from_str("vcam = \"none\"\n").unwrap();
+        assert!(!config.auto_scan);
+        assert!(!Config::default().auto_scan);
+    }
+
+    #[test]
+    fn explicit_auto_scan_values_are_preserved() {
+        let enabled: Config = toml::from_str("auto_scan = true\n").unwrap();
+        assert!(enabled.auto_scan);
+        let disabled: Config = toml::from_str("auto_scan = false\n").unwrap();
+        assert!(!disabled.auto_scan);
+    }
+
+    #[test]
+    fn old_config_files_default_audio_off_and_null_sink() {
+        let config: Config = toml::from_str("vcam = \"none\"\n").unwrap();
+        assert!(!config.audio);
+        assert_eq!(config.audio_bitrate_kbps, 32);
+        assert_eq!(config.audio_monitor, "null");
+        assert_eq!(config.audio_file, "");
+        assert_eq!(config.audio_config(), None);
+    }
+
+    #[test]
+    fn audio_config_uses_opus_48k_mono_and_configured_bitrate() {
+        let mut config = Config {
+            audio: true,
+            audio_bitrate_kbps: 48,
+            ..Config::default()
+        };
+        let audio = config.audio_config().expect("audio enabled");
+        assert_eq!(audio.codec, shuttercast_core::session::AudioCodec::Opus);
+        assert_eq!(audio.sample_rate, 48_000);
+        assert_eq!(audio.channels, 1);
+        assert_eq!(audio.bitrate_kbps, 48);
+        config.audio = false;
+        assert_eq!(config.audio_config(), None);
+    }
+
+    #[test]
+    fn audio_config_fields_round_trip() {
+        let config = Config {
+            audio: true,
+            audio_bitrate_kbps: 64,
+            audio_monitor: "file".into(),
+            audio_file: "/tmp/mic.wav".into(),
+            ..Config::default()
+        };
+        let text = toml::to_string(&config).unwrap();
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn virtual_audio_monitor_round_trips_and_keeps_default_null() {
+        let config = Config {
+            audio: true,
+            audio_monitor: "virtual".into(),
+            ..Config::default()
+        };
+        let text = toml::to_string(&config).unwrap();
+        let loaded: Config = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.audio_monitor, "virtual");
+        assert!(loaded.audio);
+        assert_eq!(Config::default().audio_monitor, "null");
+        assert!(!Config::default().audio);
     }
 
     #[test]

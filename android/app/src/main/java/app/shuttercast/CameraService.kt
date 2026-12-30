@@ -58,6 +58,7 @@ class CameraService : Service() {
         val bitrateKbps: Int,
         val cameraId: String,
         val quality: String,
+        val audioBitrateKbps: Int,
     )
 
     private data class StreamPlan(
@@ -72,6 +73,7 @@ class CameraService : Service() {
     private val generation = AtomicLong()
     private val framesOut = AtomicLong()
     private val keyframesOut = AtomicLong()
+    private lateinit var audioCapture: AudioCapture
 
     @Volatile private var thread: HandlerThread? = null
     @Volatile private var handler: Handler? = null
@@ -121,6 +123,11 @@ class CameraService : Service() {
         displayManager = dm
         displayRotation = dm?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         dm?.registerDisplayListener(displayListener, Handler(android.os.Looper.getMainLooper()))
+        audioCapture = AudioCapture(applicationContext).also {
+            it.setMuted(Commands.audioMuted)
+            it.setGain(Commands.audioGain)
+            it.setPreferredInput(Commands.audioInputId)
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -131,6 +138,18 @@ class CameraService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        var config = Config(
+            intent?.getIntExtra("width", 1280) ?: 1280,
+            intent?.getIntExtra("height", 720) ?: 720,
+            intent?.getIntExtra("fps", 30) ?: 30,
+            intent?.getIntExtra("bitrate", 4000) ?: 4000,
+            intent?.getStringExtra("camera") ?: "0",
+            intent?.getStringExtra("quality") ?: "fast",
+            intent?.getIntExtra("audioBitrate", 0) ?: 0,
+        )
+        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val useAudio = config.audioBitrateKbps > 0 && micGranted
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("Shuttercast")
             .setContentText("Streaming to your computer")
@@ -138,7 +157,26 @@ class CameraService : Service() {
             .build()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA)
+                val types = ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or
+                    if (useAudio) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0
+                try {
+                    startForeground(NOTIFICATION_ID, notification, types)
+                } catch (error: SecurityException) {
+                    if (!useAudio) throw error
+                    // A microphone foreground service can be refused (e.g. started
+                    // while the app is in the background). Keep video running.
+                    report(
+                        "audio_foreground_denied",
+                        "Microphone foreground service was denied; streaming video without audio",
+                        error,
+                    )
+                    startForeground(
+                        NOTIFICATION_ID,
+                        notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA,
+                    )
+                    config = config.copy(audioBitrateKbps = 0)
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
@@ -147,15 +185,7 @@ class CameraService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        val config = Config(
-            intent?.getIntExtra("width", 1280) ?: 1280,
-            intent?.getIntExtra("height", 720) ?: 720,
-            intent?.getIntExtra("fps", 30) ?: 30,
-            intent?.getIntExtra("bitrate", 4000) ?: 4000,
-            intent?.getStringExtra("camera") ?: "0",
-            intent?.getStringExtra("quality") ?: "fast",
-        )
-        Log.i(TAG, "CameraService.onStartCommand: ${config.width}x${config.height}@${config.fps} ${config.bitrateKbps}kbps camera=${config.cameraId} quality=${config.quality}")
+        Log.i(TAG, "CameraService.onStartCommand: ${config.width}x${config.height}@${config.fps} ${config.bitrateKbps}kbps camera=${config.cameraId} quality=${config.quality} audio=${config.audioBitrateKbps}kbps micGranted=$micGranted")
         if (!start(config)) {
             stopSelf()
         }
@@ -329,6 +359,12 @@ class CameraService : Service() {
         codec.start()
         Log.i(TAG, "CameraService.diag: inputFormat=${codec.inputFormat}" +
             " outputFormat=${codec.outputFormat}")
+        if (config.audioBitrateKbps > 0) {
+            audioCapture.setMuted(Commands.audioMuted)
+            audioCapture.setGain(Commands.audioGain)
+            audioCapture.setPreferredInput(Commands.audioInputId)
+            audioCapture.start(config.audioBitrateKbps)
+        }
         workerHandler.post {
             if (generation.get() != mine) {
                 return@post
@@ -753,6 +789,9 @@ class CameraService : Service() {
     @Synchronized
     private fun stop() {
         generation.incrementAndGet()
+        if (::audioCapture.isInitialized) {
+            audioCapture.stop()
+        }
         val workerHandler = handler
         val worker = thread
         val closingSession = session
@@ -858,5 +897,23 @@ class CameraService : Service() {
 
     fun setRotation(degrees: Int) {
         userRotation = ((degrees % 360) + 360) % 360
+    }
+
+    fun setAudioMute(muted: Boolean) {
+        if (::audioCapture.isInitialized) {
+            audioCapture.setMuted(muted)
+        }
+    }
+
+    fun setAudioGain(gain: Float) {
+        if (::audioCapture.isInitialized) {
+            audioCapture.setGain(gain)
+        }
+    }
+
+    fun setAudioInput(inputId: String) {
+        if (::audioCapture.isInitialized) {
+            audioCapture.setPreferredInput(inputId)
+        }
     }
 }
